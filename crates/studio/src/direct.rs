@@ -16,6 +16,8 @@ pub enum Direct {
     Type(String),
     Erase(u32),
     HideKeyboard,
+    /// Turn the screen: from upright to its side, and back.
+    Rotate,
 }
 
 impl Direct {
@@ -41,6 +43,7 @@ impl Direct {
             Self::Type(_) => "typing".into(),
             Self::Erase(_) => "erasing".into(),
             Self::HideKeyboard => "hiding the keyboard".into(),
+            Self::Rotate => "turning the screen".into(),
         }
     }
 }
@@ -68,6 +71,7 @@ pub async fn perform(driver: Arc<dyn Driver>, what: Direct, limit: Duration) -> 
             Direct::Type(t) => driver.type_text(&t).await,
             Direct::Erase(n) => driver.erase(n).await,
             Direct::HideKeyboard => driver.hide_keyboard().await,
+            Direct::Rotate => driver.rotate().await,
         }
     });
     match done.await {
@@ -98,12 +102,12 @@ mod tests {
         let before = dev.actions().len();
         let (a, b) = (Point::new(100, 900), Point::new(100, 300));
         let swipe = Gesture::Swipe { from: a, to: b, duration: Duration::from_millis(250) };
-        for what in [Direct::Gesture(Gesture::Tap(a)), Direct::Gesture(swipe), Direct::Key(Key::Home)] {
+        for what in [Direct::Gesture(Gesture::Tap(a)), Direct::Gesture(swipe), Direct::Key(Key::Home), Direct::Rotate] {
             perform(dev.clone(), what, LIMIT).await.unwrap();
         }
         let done = dev.actions().split_off(before);
         assert!(
-            matches!(done.as_slice(), [Action::Tap(p), Action::Swipe(f, t), Action::Key(Key::Home)]
+            matches!(done.as_slice(), [Action::Tap(p), Action::Swipe(f, t), Action::Key(Key::Home), Action::Rotate]
             if *p == a && *f == a && *t == b),
             "{done:?}"
         );

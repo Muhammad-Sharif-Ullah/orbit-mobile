@@ -14,6 +14,7 @@
 //! `async fn` is still not dyn compatible, and the scheduler holds `Arc<dyn Driver>`.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -89,6 +90,19 @@ pub struct Frame {
 pub enum FrameFormat {
     Png,
     Jpeg,
+    /// Plain pixels, 4 bytes each, without gaps between the rows: nothing to decode.
+    Bgra {
+        width: u32,
+        height: u32,
+    },
+}
+
+/// What a finger on the screen does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FingerPhase {
+    Down,
+    Move,
+    Up,
 }
 
 /// What to do with runtime permission prompts when launching.
@@ -245,6 +259,23 @@ pub fn detect_android_alert(h: &Hierarchy) -> Option<SystemAlert> {
 
 pub type Result<T, E = DriverError> = std::result::Result<T, E>;
 
+/// A video being recorded. Dropping it stops the recording and throws it away.
+#[async_trait]
+pub trait Film: Send + Sync {
+    /// Stop, and write the video (MP4) to `to`. Returns the files: a device that cannot record
+    /// for long gives further parts, named by [`part_file`].
+    async fn save(self: Box<Self>, to: &Path) -> Result<Vec<PathBuf>>;
+}
+
+/// The file of part `n` of a video: `login.mp4`, `login-part2.mp4`, …
+pub fn part_file(to: &Path, n: usize) -> PathBuf {
+    if n <= 1 {
+        return to.to_path_buf();
+    }
+    let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    to.with_file_name(format!("{stem}-part{n}.mp4"))
+}
+
 /// A device Orbit can drive.
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -280,6 +311,17 @@ pub trait Driver: Send + Sync {
 
     async fn swipe(&self, from: Point, to: Point, duration: Duration) -> Result<()>;
 
+    /// Whether [`Driver::finger`] works now; until it does, whole gestures are sent.
+    fn has_finger(&self) -> bool {
+        false
+    }
+
+    /// Put a finger on the screen, move it or lift it, right away. `x` and `y` are parts of the
+    /// screen, from 0 to 1. For using the device by hand; flows send whole gestures.
+    async fn finger(&self, _phase: FingerPhase, _x: f32, _y: f32) -> Result<()> {
+        Err(DriverError::Unsupported { op: "live touch".into(), detail: "use a tap or a swipe".into() })
+    }
+
     /// Type into the focused field.
     async fn type_text(&self, text: &str) -> Result<()>;
 
@@ -297,8 +339,19 @@ pub trait Driver: Send + Sync {
 
     async fn hide_keyboard(&self) -> Result<()>;
 
+    /// Turn the screen: from upright to its side, and back. An app that supports only one
+    /// direction keeps it.
+    async fn rotate(&self) -> Result<()> {
+        Err(DriverError::Unsupported { op: "rotate".into(), detail: "turn the device by hand".into() })
+    }
+
     /// A PNG of the screen.
     async fn screenshot(&self) -> Result<Vec<u8>>;
+
+    /// Film the screen from now on, until the film is saved or dropped.
+    async fn film(&self) -> Result<Box<dyn Film>> {
+        Err(DriverError::Unsupported { op: "video".into(), detail: "take screenshots instead".into() })
+    }
 
     /// A quick picture for a live preview: may be smaller and lossy (JPEG), never used in
     /// reports. Defaults to [`Driver::screenshot`].
@@ -335,6 +388,12 @@ mod tests {
         for (name, k) in Key::ALL {
             assert_eq!(k.name(), name);
         }
+    }
+
+    #[test]
+    fn parts_of_a_video_are_numbered() {
+        assert_eq!(part_file(Path::new("a/login.mp4"), 1), Path::new("a/login.mp4"));
+        assert_eq!(part_file(Path::new("a/login.mp4"), 2), Path::new("a/login-part2.mp4"));
     }
 
     #[test]

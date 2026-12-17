@@ -392,38 +392,28 @@ impl Studio {
     fn keyboard() -> Vec<AnyElement> {
         let mac = cfg!(target_os = "macos");
         let keys = |m: &str, other: &str| if mac { m.to_string() } else { other.to_string() };
-        let groups: [(&'static str, Vec<(&'static str, String)>); 3] = [
-            (
-                "Window",
-                vec![
-                    ("Settings", keys("⌘,", "Ctrl+,")),
-                    ("Fold the sidebar", keys("⌘B", "Ctrl+B")),
-                    ("Fold the bottom panel", keys("⌘J", "Ctrl+J")),
-                    ("Show or hide properties", keys("⌥⌘B", "Ctrl+Alt+B")),
-                    ("Quit", keys("⌘Q", "Ctrl+Q")),
-                ],
-            ),
-            (
-                "Run",
-                vec![
-                    ("Run Test", keys("⌘R", "Ctrl+R")),
-                    ("Run from the selected step", keys("⇧⌘R", "Ctrl+Shift+R")),
-                    ("Save", keys("⌘S", "Ctrl+S")),
-                ],
-            ),
-            (
-                "Editor",
-                vec![
-                    ("Suggestions", "Ctrl+Space".into()),
-                    ("Undo, redo", keys("⌘Z, ⇧⌘Z", "Ctrl+Z, Ctrl+Shift+Z")),
-                    ("Comment lines", keys("⌘/", "Ctrl+/")),
-                    ("Indent, outdent", keys("⇥, ⇧⇥", "Tab, Shift+Tab")),
-                    ("Move lines", keys("⌥↑, ⌥↓", "Alt+↑, Alt+↓")),
-                    ("Duplicate line", keys("⇧⌘D", "Ctrl+Shift+D")),
-                    ("Delete line", keys("⇧⌘K", "Ctrl+Shift+K")),
-                ],
-            ),
-        ];
+        let mut groups: Vec<(&'static str, Vec<(&'static str, String)>)> = orbit_studio::shortcuts::Group::ALL
+            .into_iter()
+            .map(|g| {
+                let rows = orbit_studio::shortcuts::ALL.iter().filter(|s| s.group == g);
+                (g.title(), rows.map(|s| (s.what, s.keys(mac))).collect())
+            })
+            .collect();
+        if let Some((_, rows)) = groups.first_mut() {
+            rows.push(("Quit", keys("⌘Q", "Ctrl+Q")));
+        }
+        groups.push((
+            "Editor",
+            vec![
+                ("Suggestions", "Ctrl+Space".into()),
+                ("Undo, redo", keys("⌘Z, ⇧⌘Z", "Ctrl+Z, Ctrl+Shift+Z")),
+                ("Comment lines", keys("⌘/", "Ctrl+/")),
+                ("Indent, outdent", keys("⇥, ⇧⇥", "Tab, Shift+Tab")),
+                ("Move lines", keys("⌥↑, ⌥↓", "Alt+↑, Alt+↓")),
+                ("Duplicate line", keys("⇧⌘D", "Ctrl+Shift+D")),
+                ("Delete line", keys("⇧⌘K", "Ctrl+Shift+K")),
+            ],
+        ));
         groups
             .into_iter()
             .map(|(title, rows)| {

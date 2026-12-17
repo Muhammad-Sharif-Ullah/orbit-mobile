@@ -109,6 +109,8 @@ pub enum Action {
     Clear(String),
     Screenshot,
     HideKeyboard,
+    Rotate,
+    Finger(orbit_driver::FingerPhase, f32, f32),
 }
 
 #[derive(Debug, Default)]
@@ -485,12 +487,29 @@ impl Driver for MockDevice {
         Ok(())
     }
 
+    async fn finger(&self, phase: orbit_driver::FingerPhase, x: f32, y: f32) -> Result<()> {
+        self.call("finger").await?;
+        self.lock().log.push(Action::Finger(phase, x, y));
+        Ok(())
+    }
+
+    async fn rotate(&self) -> Result<()> {
+        self.call("rotate").await?;
+        self.lock().log.push(Action::Rotate);
+        Ok(())
+    }
+
     async fn screenshot(&self) -> Result<Vec<u8>> {
         self.call("screenshot").await?;
         let mut st = self.lock();
         st.log.push(Action::Screenshot);
         let png = self.foreground_app(&st).and_then(|a| a.screens.get(&st.screen)).and_then(|s| s.png.clone());
         Ok(png.unwrap_or_else(|| BLANK_PNG.to_vec()))
+    }
+
+    async fn film(&self) -> Result<Box<dyn orbit_driver::Film>> {
+        self.call("film").await?;
+        Ok(Box::new(MockFilm))
     }
 
     async fn launch_app(&self, app: &str, options: &LaunchOptions) -> Result<()> {
@@ -610,6 +629,18 @@ pub mod build {
                 tap("home", "logout", "login"),
             ],
         }
+    }
+}
+
+/// Stands in for a recording; the file is not a real video.
+struct MockFilm;
+
+#[async_trait]
+impl orbit_driver::Film for MockFilm {
+    async fn save(self: Box<Self>, to: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+        std::fs::write(to, b"mock video")
+            .map_err(|e| DriverError::InvalidInput(format!("cannot write {}: {e}", to.display())))?;
+        Ok(vec![to.to_path_buf()])
     }
 }
 

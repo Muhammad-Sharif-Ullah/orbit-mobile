@@ -62,6 +62,8 @@ Each list item is a step. A few steps can be written bare (`- launch`); the rest
 | `set` | map of variables | `- set: { count: "${count + 1}" }` |
 | `script` | rhai source; top-level assignments become variables | `- script: "let total = price * qty;"` |
 | `screenshot` | none or a name | `- screenshot: cart` |
+| `start_video` | none or a name: film from here on, into its own file | `- start_video: checkout` |
+| `stop_video` | none: save the video (the end of the flow does it too) | `- stop_video` |
 | `fail`, `log` | text | `- fail: "unexpected screen"` |
 
 ```yaml

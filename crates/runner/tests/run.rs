@@ -43,6 +43,16 @@ async fn run_with(
     flow_src: &str,
     row: Option<orbit_flow::data::Row>,
 ) -> (FlowResult, Vec<RunEvent>, Arc<MockDevice>) {
+    run_cfg(device, dir, flow_src, row, &config(&dir.0)).await
+}
+
+async fn run_cfg(
+    device: MockDevice,
+    dir: &Dir,
+    flow_src: &str,
+    row: Option<orbit_flow::data::Row>,
+    cfg: &RunConfig,
+) -> (FlowResult, Vec<RunEvent>, Arc<MockDevice>) {
     let path = dir.write("flow.yaml", flow_src);
     let set = orbit_flow::load(std::slice::from_ref(&path));
     assert!(!set.has_errors(), "{:#?}", set.diagnostics);
@@ -50,7 +60,7 @@ async fn run_with(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let device = Arc::new(device);
     let job = Job { id: 1, flow, flows: Arc::new(set), row, attempt: 1 };
-    let r = run_job(device.clone(), job, &config(&dir.0), EventSink::new(tx), CancellationToken::new()).await;
+    let r = run_job(device.clone(), job, cfg, EventSink::new(tx), CancellationToken::new()).await;
     let mut events = Vec::new();
     while let Ok(e) = rx.try_recv() {
         events.push(e);
@@ -263,4 +273,41 @@ async fn read_slower_than_timeout_still_finds_element() {
     let flow = "app: com.example\ndefaults: { timeout: 2s }\nsteps:\n  - launch\n  - tap: { id: username }\n";
     let (r, _, _) = run_with(dev, &dir, flow, None).await;
     assert_eq!(r.status, FlowStatus::Passed, "{r:#?}");
+}
+
+fn videos(r: &orbit_runner::FlowResult) -> Vec<String> {
+    let name = |p: &std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+    r.artifacts.iter().filter(|p| p.extension().is_some_and(|e| e == "mp4") && p.exists()).map(name).collect()
+}
+
+#[tokio::test]
+async fn a_flow_films_parts_into_their_own_files() {
+    let dir = Dir::new("film-parts");
+    let steps = "app: com.example\nsteps:\n  - launch\n  - start_video: sign in\n  - stop_video\n  - start_video\n";
+    let (r, _, _) = run_with(device(), &dir, steps, None).await;
+    assert_eq!(r.status, FlowStatus::Passed, "{:?}", r.message);
+    // The second one is still running at the end of the flow.
+    assert_eq!(videos(&r), ["01-sign_in.mp4", "02-step-4.mp4"]);
+
+    let (r, _, _) = run_with(device(), &dir, "app: com.example\nsteps:\n  - launch\n  - stop_video\n", None).await;
+    assert!(r.message.unwrap().contains("add `start_video`"));
+}
+
+#[tokio::test]
+async fn whole_flows_are_filmed_when_asked() {
+    use orbit_runner::Video;
+    let dir = Dir::new("film-whole");
+    let (good, bad) =
+        ("app: com.example\nsteps:\n  - launch\n", "app: com.example\nsteps:\n  - launch\n  - fail: no\n");
+    for (video, flow, want) in [
+        (Video::Off, good, 0),
+        (Video::All, good, 1),
+        (Video::Failed, good, 0),
+        (Video::Failed, bad, 1),
+        (Video::Failed, "app: com.example\nsteps:\n  - launch\n  - start_video\n  - stop_video\n", 1),
+    ] {
+        let cfg = RunConfig { video, ..config(&dir.0) };
+        let (r, _, _) = run_cfg(device(), &dir, flow, None, &cfg).await;
+        assert_eq!(videos(&r).len(), want, "{video:?} {flow}");
+    }
 }

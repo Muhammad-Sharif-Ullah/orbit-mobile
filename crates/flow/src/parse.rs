@@ -58,6 +58,8 @@ pub const STEP_KEYS: &[&str] = &[
     "set",
     "script",
     "screenshot",
+    "start_video",
+    "stop_video",
     "fail",
     "log",
 ];
@@ -66,7 +68,18 @@ pub const STEP_KEYS: &[&str] = &[
 pub const OPTION_KEYS: &[&str] = &["timeout", "retries", "optional", "when", "label"];
 
 /// Step keys that may be written as a bare string (`- launch`).
-const BARE_STEPS: &[&str] = &["launch", "stop", "clear_data", "back", "home", "hide_keyboard", "screenshot", "erase"];
+const BARE_STEPS: &[&str] = &[
+    "launch",
+    "stop",
+    "clear_data",
+    "back",
+    "home",
+    "hide_keyboard",
+    "screenshot",
+    "start_video",
+    "stop_video",
+    "erase",
+];
 
 const SELECTOR_KEYS: &[&str] = &[
     "id",
@@ -545,6 +558,8 @@ impl Parser {
             "home" => StepKind::Key(Key::Home),
             "hide_keyboard" => StepKind::HideKeyboard,
             "screenshot" => StepKind::Screenshot(app_arg(self, v, "screenshot")),
+            "start_video" => StepKind::StartVideo(app_arg(self, v, "start_video")),
+            "stop_video" => StepKind::StopVideo,
             "tap" => StepKind::Tap(self.selector(v, true, &[])?.0),
             "double_tap" => StepKind::DoubleTap(self.selector(v, true, &[])?.0),
             "long_press" => {

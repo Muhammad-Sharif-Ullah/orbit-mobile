@@ -42,6 +42,10 @@ pub enum Icon {
     SideBySide,
     Pin,
     HideKeyboard,
+    Rotate,
+    Camera,
+    Video,
+    StopVideo,
     RunFrom,
     Hand,
     Minimize,
@@ -95,6 +99,10 @@ impl Icon {
             Icon::SideBySide => "side-by-side",
             Icon::Pin => "pin",
             Icon::HideKeyboard => "hide-keyboard",
+            Icon::Rotate => "rotate",
+            Icon::Camera => "camera",
+            Icon::Video => "video",
+            Icon::StopVideo => "stop-video",
             Icon::RunFrom => "run-from",
             Icon::Hand => "hand",
             Icon::Minimize => "minimize",
@@ -172,6 +180,18 @@ impl Icon {
             Icon::HideKeyboard => {
                 r##"<rect x="2" y="4" width="20" height="11" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 11h8M9 19l3 2 3-2"/>"##
             }
+            Icon::Rotate => {
+                r##"<rect x="3" y="9" width="10" height="12" rx="2"/><path d="M8 5h7a5 5 0 0 1 5 5v5"/><path d="m17 12.500 3 3 3-3"/>"##
+            }
+            Icon::Camera => {
+                r##"<path d="M4 7h3.500L9 4.500h6L16.500 7H20a1.500 1.500 0 0 1 1.500 1.500V18a1.500 1.500 0 0 1-1.500 1.500H4A1.500 1.500 0 0 1 2.500 18V8.500A1.500 1.500 0 0 1 4 7z"/><circle cx="12" cy="13" r="3.500"/>"##
+            }
+            Icon::Video => {
+                r##"<rect x="2.500" y="6.500" width="13" height="11" rx="2"/><path d="m15.500 10.500 6-3.500v10l-6-3.500"/>"##
+            }
+            Icon::StopVideo => {
+                r##"<circle cx="12" cy="12" r="9"/><rect x="8.500" y="8.500" width="7" height="7" rx="1" fill="#000"/>"##
+            }
             Icon::RunFrom => r##"<path d="M5 4v16"/><path d="M10 5v14l10-7z" fill="#000"/>"##,
             Icon::Hand => {
                 r##"<path d="M9 11V5a2 2 0 0 1 4 0v5l5 1.2a2 2 0 0 1 1.5 2.2L18.6 19a3 3 0 0 1-3 2.5h-3.2a3 3 0 0 1-2.3-1.1L5.5 15a1.8 1.8 0 0 1 2.6-2.4L9 13.4z"/>"##
@@ -194,7 +214,7 @@ impl Icon {
         }
     }
 
-    const ALL: [Icon; 46] = [
+    const ALL: [Icon; 50] = [
         Icon::Home,
         Icon::Files,
         Icon::Devices,
@@ -229,6 +249,10 @@ impl Icon {
         Icon::SideBySide,
         Icon::Pin,
         Icon::HideKeyboard,
+        Icon::Rotate,
+        Icon::Camera,
+        Icon::Video,
+        Icon::StopVideo,
         Icon::RunFrom,
         Icon::Hand,
         Icon::Minimize,

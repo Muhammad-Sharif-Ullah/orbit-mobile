@@ -1,28 +1,37 @@
-//! Fast live preview for simulators: `agent-ios/SimFrames/main.swift`, compiled once per Xcode
-//! into Orbit's cache, streams the simulator's framebuffer as JPEG frames (up to 30 a second,
-//! only when the picture changes). One stream per simulator; it ends with its driver.
+//! Fast live preview for simulators, and a finger that follows the person:
+//! `agent-ios/SimFrames/main.swift`, compiled once per Xcode into Orbit's cache, streams the
+//! simulator's framebuffer as plain pixels (up to 60 a second, only when the picture changes)
+//! and takes touches. One stream per simulator; it ends with its driver.
 
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 const SOURCE: &str = include_str!("../../../agent-ios/SimFrames/main.swift");
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_FPS: u32 = 30;
-const QUALITY: u32 = 70;
-/// No frame is larger than this: a bigger length means the stream is out of step.
-const MAX_FRAME: usize = 16 * 1024 * 1024;
+const MAX_FPS: u32 = 60;
+/// No picture is larger than this: more means the stream is out of step.
+const MAX_SIDE: u32 = 8192;
+
+/// Plain pixels (BGRA).
+#[derive(Debug)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
 
 /// What the stream has to show.
 #[derive(Debug, Clone)]
 pub enum Latest {
     Starting,
-    Frame(Arc<Vec<u8>>, u64),
+    Frame(Arc<Picture>, u64),
     Failed(String),
 }
 
@@ -30,36 +39,47 @@ pub enum Latest {
 #[derive(Debug)]
 pub struct Stream {
     pub latest: watch::Receiver<Latest>,
+    /// Touches, a line each.
+    touches: mpsc::UnboundedSender<String>,
+    touch_ready: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        self.touch_ready.store(false, Ordering::Relaxed);
         self.task.abort();
     }
 }
 
 impl Stream {
-    pub fn start(binary: PathBuf, udid: &str, developer_dir: &str, width: u32) -> Self {
+    pub fn start(binary: PathBuf, udid: &str, developer_dir: &str, width: u32, touch_ready: Arc<AtomicBool>) -> Self {
+        let (touches, lines) = mpsc::unbounded_channel();
+        let ready = Arc::clone(&touch_ready);
         let (tx, rx) = watch::channel(Latest::Starting);
         let mut cmd = Command::new(binary);
         cmd.arg(udid)
             .arg(developer_dir)
             .arg(width.to_string())
-            .arg(QUALITY.to_string())
             .arg(MAX_FPS.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let task = tokio::spawn(async move {
-            let failed = match run(cmd, &tx).await {
+            let failed = match run(cmd, &tx, lines, &ready).await {
                 Ok(()) => "the simulator preview stream ended".to_string(),
                 Err(e) => e,
             };
+            ready.store(false, Ordering::Relaxed);
             let _ = tx.send(Latest::Failed(failed));
         });
-        Self { latest: rx, task }
+        Self { latest: rx, touches, touch_ready, task }
+    }
+
+    /// False when the tool has ended.
+    pub fn touch(&self, line: String) -> bool {
+        self.touches.send(line).is_ok()
     }
 
     pub fn failed(&self) -> Option<String> {
@@ -70,32 +90,80 @@ impl Stream {
     }
 }
 
-async fn run(mut cmd: Command, tx: &watch::Sender<Latest>) -> Result<(), String> {
+async fn run(
+    mut cmd: Command,
+    tx: &watch::Sender<Latest>,
+    mut touches: mpsc::UnboundedReceiver<String>,
+    touch_ready: &Arc<AtomicBool>,
+) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| format!("cannot start the simulator preview: {e}"))?;
     // Kept open: the tool exits when it closes.
-    let _stdin = child.stdin.take();
+    let mut stdin = child.stdin.take().ok_or("the simulator preview takes no input")?;
     let mut stdout = child.stdout.take().ok_or("the simulator preview has no output")?;
-    let mut stderr = child.stderr.take().ok_or("the simulator preview has no error output")?;
-    let mut serial = 0u64;
-    loop {
-        let mut header = [0u8; 4];
-        if stdout.read_exact(&mut header).await.is_err() {
-            let mut msg = String::new();
-            let _ = tokio::time::timeout(Duration::from_secs(1), stderr.read_to_string(&mut msg)).await;
-            let msg = msg.trim();
-            return Err(if msg.is_empty() { "the simulator preview stopped".to_string() } else { msg.to_string() });
+    let stderr = child.stderr.take().ok_or("the simulator preview has no error output")?;
+    let ready = Arc::clone(touch_ready);
+    let messages = async move {
+        let mut last = String::new();
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            match l.trim() {
+                "touch ready" => ready.store(true, Ordering::Relaxed),
+                // Whole gestures through the helper still work.
+                l if l.starts_with("touch failed") => {}
+                l => last = l.to_string(),
+            }
         }
-        let len = u32::from_be_bytes(header) as usize;
-        if len == 0 || len > MAX_FRAME {
-            return Err(format!("the simulator preview sent a bad frame length ({len})"));
+        last
+    };
+    let write = async move {
+        while let Some(line) = touches.recv().await {
+            if stdin.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
         }
-        let mut frame = vec![0u8; len];
-        stdout.read_exact(&mut frame).await.map_err(|e| format!("the simulator preview stopped: {e}"))?;
-        serial += 1;
-        if tx.send(Latest::Frame(Arc::new(frame), serial)).is_err() {
-            return Ok(()); // nobody is watching any more
+        // Until the stream ends: closing stdin would end it.
+        std::future::pending::<()>().await;
+        drop(stdin);
+    };
+    let pictures = async {
+        let mut serial = 0u64;
+        loop {
+            let mut header = [0u8; 8];
+            if stdout.read_exact(&mut header).await.is_err() {
+                return Ok(None);
+            }
+            let [a, b, c, d, e, f, g, h] = header;
+            let (width, height) = (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]));
+            if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+                return Err(format!("the simulator preview sent a bad picture size ({width}x{height})"));
+            }
+            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            stdout.read_exact(&mut pixels).await.map_err(|e| format!("the simulator preview stopped: {e}"))?;
+            serial += 1;
+            if tx.send(Latest::Frame(Arc::new(Picture { width, height, pixels }), serial)).is_err() {
+                return Ok(Some(())); // nobody is watching any more
+            }
         }
+    };
+    let mut messages = std::pin::pin!(messages);
+    let mut write = std::pin::pin!(write);
+    let mut pictures = std::pin::pin!(pictures);
+    let mut said = None;
+    let ended = loop {
+        tokio::select! {
+            r = &mut pictures => break r?,
+            m = &mut messages, if said.is_none() => said = Some(m),
+            () = &mut write => {}
+        }
+    };
+    if ended.is_some() {
+        return Ok(());
     }
+    let msg = match said {
+        Some(m) => m,
+        None => tokio::time::timeout(Duration::from_secs(1), messages).await.unwrap_or_default(),
+    };
+    Err(if msg.is_empty() { "the simulator preview stopped".to_string() } else { msg })
 }
 
 /// The compiled tool for this Xcode, compiling it on first use (about 1 s).
@@ -141,9 +209,10 @@ pub async fn binary() -> Result<PathBuf, String> {
 mod tests {
     #[test]
     fn source_states_its_protocol() {
-        // The reader above depends on these: a 4-byte big-endian length per frame, and exiting
-        // when stdin closes.
-        assert!(super::SOURCE.contains("bigEndian"));
+        // The reader above depends on these: the size before each picture, the words on stderr,
+        // and exiting when stdin closes.
+        assert!(super::SOURCE.contains("littleEndian"));
+        assert!(super::SOURCE.contains("touch ready") && super::SOURCE.contains("touch failed"));
         assert!(super::SOURCE.contains("standardInput"));
     }
 }

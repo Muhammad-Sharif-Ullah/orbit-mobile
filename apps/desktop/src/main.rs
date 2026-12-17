@@ -240,7 +240,10 @@ async fn picture(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name: &str) {
     sleep(cx, 400).await;
     let shown = cx.update(|cx| cx.windows().into_iter().max_by_key(|w| w.window_id()));
     let Some(window) = shown else { return };
-    let saved = window.update(cx, |_, window, _| {
+    let saved = window.update(cx, |_, window, cx| {
+        // A covered window is not drawn again by itself.
+        window.refresh();
+        window.draw(cx).clear(cx);
         window
             .render_to_image()
             .map_err(|e| e.to_string())?
@@ -389,14 +392,68 @@ async fn interacts(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
         let _ = s.update(cx, |s, cx| s.refresh(cx));
         typed = typed || s.update(cx, |s, _| shows(s, "hi") && !shows(s, "hix")).unwrap_or(false);
     }
+    let _ = s.update(cx, |s, cx| s.show_shot_menu(gpui::point(gpui::px(980.), gpui::px(430.)), cx));
+    picture(s, cx, "6c-screenshot-menu").await;
+    let _ = s.update(cx, |s, cx| s.close_menu(cx));
+    // The two buttons under the keys. The person's clipboard and project are left as they were.
+    let clipboard = cx.update(|cx| cx.read_from_clipboard());
+    let temp = std::env::temp_dir().join(format!("orbit-selftest-shots-{}", std::process::id()));
+    let root = s.update(cx, |s, cx| {
+        let root = std::mem::replace(&mut s.root, temp.clone());
+        s.take_screenshot(orbit_studio::shot::Extent::Screen, cx);
+        root
+    });
+    let shot = until(s, cx, |s| s.status.starts_with("screenshot copied and saved")).await
+        && temp.join("screenshots").read_dir().is_ok_and(|d| d.count() == 1);
+    // The video button: once to start, once to save.
+    let _ = s.update(cx, |s, cx| s.toggle_film(cx));
+    let filmed = until(s, cx, |s| s.status.starts_with("recording a video")).await;
+    #[cfg(feature = "pictures")]
+    picture(s, cx, "6d-recording").await;
+    #[cfg(feature = "pictures")]
+    {
+        let _ = s.update(cx, |s, cx| s.show_run_menu(cx));
+        picture(s, cx, "6e-run-menu").await;
+        let _ = s.update(cx, |s, cx| s.close_menu(cx));
+    }
+    let _ = s.update(cx, |s, cx| s.toggle_film(cx));
+    let filmed = filmed
+        && until(s, cx, |s| s.status.starts_with("video saved")).await
+        && temp.join("recordings").read_dir().is_ok_and(|d| d.count() == 1);
+    sleep(cx, 200).await;
+    #[cfg(feature = "pictures")]
+    {
+        let _ = s.update(cx, |s, _| s.bottom = studio::BottomTab::Output);
+        picture(s, cx, "6f-saved").await;
+    }
+    // The message about it is there once, and opens it; a deleted file is not opened.
+    let linked = s
+        .update(cx, |s, cx| {
+            let once = s.links_to_last_saved() == 1;
+            s.open_saved(&temp.join("gone.png"), cx);
+            once && s.status.starts_with("cannot open")
+        })
+        .unwrap_or(false);
+    if let Ok(root) = root {
+        let _ = s.update(cx, |s, _| s.root = root);
+    }
+    let _ = std::fs::remove_dir_all(&temp);
+    if let Some(b) = clipboard {
+        cx.update(|cx| cx.write_to_clipboard(b));
+    }
+    let _ = s.update(cx, |s, cx| s.rotate(cx));
+    let turned = until(s, cx, |s| s.ready()).await
+        && s.update(cx, |s, _| s.status.starts_with("turning the screen")).unwrap_or(false);
     let same = before.is_ok_and(|b| s.update(cx, |s, _| s.doc.text() == b).unwrap_or(false));
     let status = s.update(cx, |s, cx| {
         s.set_mode(Mode::Record, cx);
         s.visible_texts(8)
     });
-    let ok = reached && typed && same;
+    let ok = reached && typed && same && shot && filmed && linked && turned;
     if !ok {
-        eprintln!("selftest: interact: reached {reached}, typed {typed}, flow unchanged {same}, {status:?}");
+        eprintln!(
+            "selftest: interact: reached {reached}, typed {typed}, flow unchanged {same}, screenshot {shot}, video {filmed}, linked {linked}, turned {turned}, {status:?}"
+        );
     }
     ok
 }
@@ -509,9 +566,27 @@ async fn shortcuts_need_no_click(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> b
         });
     }
     let _ = s.update(cx, |s, cx| s.go(studio::Page::Explorer, cx));
-    let ok = works == [true, false, true, false];
+    draw(cx);
+    // The same keys with the cursor in the editor: what is not the editor's is the window's.
+    let mut modes = Vec::new();
+    for key in ["ctrl-5", "ctrl-4", "ctrl-6"] {
+        cx.update(|cx| {
+            let Some(w) = cx.windows().into_iter().min_by_key(|w| w.window_id()) else { return };
+            let _ = w.update(cx, |_, window, cx| {
+                let _ = s.update(cx, |s, cx| s.focus_editor(window, cx));
+                if let Ok(k) = gpui::Keystroke::parse(key) {
+                    window.dispatch_keystroke(k, cx);
+                }
+            });
+        });
+        draw(cx);
+        modes.extend(s.update(cx, |s, _| s.mode).ok());
+    }
+    use studio::Mode;
+    let switched = modes == [Mode::Inspect, Mode::Interact, Mode::Record];
+    let ok = works == [true, false, true, false] && switched;
     if !ok {
-        eprintln!("selftest: shortcuts without a click: {works:?}");
+        eprintln!("selftest: shortcuts without a click: {works:?}, modes {modes:?}");
     }
     ok
 }
@@ -690,6 +765,8 @@ async fn settings_apply(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
         }
     }
     picture(s, cx, "14-settings-editor").await;
+    let _ = s.update(cx, |s, cx| s.show_section(Section::Keyboard, cx));
+    picture(s, cx, "14b-shortcuts").await;
     for (theme, name) in [(1, "dark"), (2, "light")] {
         for (page, what) in [
             (Page::Settings, "settings"),
@@ -988,6 +1065,25 @@ impl DeviceTest {
 
 /// The same, on a real device, using only the system Settings app (read-only: it opens a page
 /// and goes back). Prints the recorded YAML and timings.
+/// Scroll the page by hand, up and down, and count the pictures shown in each second.
+async fn scrolls_live(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> Vec<usize> {
+    // The flow closed the app.
+    let _ = s.update(cx, |s, cx| s.run_step(0, cx));
+    settle(s, cx, true).await;
+    let _ = s.update(cx, |s, cx| s.set_mode(studio::Mode::Interact, cx));
+    sleep(cx, 500).await;
+    let mut shown = Vec::new();
+    for direction in [-1f32, 1., -1., 1.] {
+        for _ in 0..60 {
+            let _ = s.update(cx, |s, cx| s.scroll_live((0.5, 0.5), 0., direction * 0.012, cx));
+            sleep(cx, 15).await;
+        }
+        shown.push(s.update(cx, |s, _| s.fps()).unwrap_or_default());
+        sleep(cx, 800).await;
+    }
+    shown
+}
+
 async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: DeviceTest) -> i32 {
     let started = std::time::Instant::now();
     let dir = std::env::temp_dir().join(format!("orbit-desktop-{}-{}", test.platform, std::process::id()));
@@ -1051,6 +1147,7 @@ async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: Dev
     settle(&s, cx, false).await;
     step("full_run_ms", t);
 
+    let scroll_fps = scrolls_live(&s, cx).await;
     let Ok((saved, steps, run, m, peak_fps)) = s.update(cx, |s, _| {
         (
             std::fs::read_to_string(s.doc.path()).unwrap_or_default(),
@@ -1075,7 +1172,7 @@ async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: Dev
     }
     println!("{saved}");
     println!(
-        "{{\"run\":\"{}\",\"step_status\":\"{:?}\",\"steps_passed\":{all_passed},{},\"peak_fps\":{},\"total_ms\":{},\"render_max_ms\":{:.3},\"handler_max_ms\":{:.3}}}",
+        "{{\"run\":\"{}\",\"step_status\":\"{:?}\",\"steps_passed\":{all_passed},{},\"peak_fps\":{},\"scroll_fps\":{scroll_fps:?},\"total_ms\":{},\"render_max_ms\":{:.3},\"handler_max_ms\":{:.3}}}",
         run.map_or("none", |r| r.label()),
         steps,
         timings.join(","),

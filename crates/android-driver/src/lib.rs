@@ -11,6 +11,7 @@
 //! caller's future is dropped (Ctrl-C, UI Stop, step timeout).
 
 pub mod agent;
+mod film;
 mod text;
 
 use std::sync::Arc;
@@ -21,7 +22,8 @@ use async_trait::async_trait;
 use orbit_adb::{Adb, AdbError, LONG, SHORT};
 use orbit_core::{DeviceId, DeviceInfo, DeviceStatus, Hierarchy, Platform, Point};
 use orbit_driver::{
-    Driver, DriverError, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result, SystemAlert,
+    Driver, DriverError, FingerPhase, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result,
+    SystemAlert,
 };
 
 pub use text::{escape_input_text, shell_quote};
@@ -63,6 +65,9 @@ pub struct AndroidDriver {
     adb: Adb,
     id: DeviceId,
     agent: Arc<AgentSlot>,
+    /// The person's own rotation settings (`accelerometer_rotation`, `user_rotation`), kept
+    /// while Orbit turns the screen and put back on close.
+    rotation: Arc<tokio::sync::Mutex<Option<(String, String)>>>,
 }
 
 impl AndroidDriver {
@@ -83,6 +88,7 @@ impl AndroidDriver {
                 state: tokio::sync::Mutex::new(state),
                 active: AtomicBool::new(false),
             }),
+            rotation: Arc::default(),
         }
     }
 
@@ -490,6 +496,25 @@ impl Driver for AndroidDriver {
             .map(|_| ())
     }
 
+    fn has_finger(&self) -> bool {
+        self.agent.active.load(Ordering::Relaxed)
+    }
+
+    async fn finger(&self, phase: FingerPhase, x: f32, y: f32) -> Result<()> {
+        let what = match phase {
+            FingerPhase::Down => "DOWN",
+            FingerPhase::Move => "MOVE",
+            FingerPhase::Up => "UP",
+        };
+        match self.agent("live touch", &format!("FINGER {what} {x:.5} {y:.5}"), SHORT).await? {
+            Some(_) => Ok(()),
+            None => Err(DriverError::Unsupported {
+                op: "live touch".into(),
+                detail: "Orbit's helper on the device stopped; scroll again".into(),
+            }),
+        }
+    }
+
     async fn type_text(&self, text: &str) -> Result<()> {
         if text.is_empty() {
             return Ok(());
@@ -561,8 +586,24 @@ impl Driver for AndroidDriver {
         Ok(())
     }
 
+    async fn rotate(&self) -> Result<()> {
+        let out = self.sh("rotate", ROTATION_PROBE, SHORT).await?;
+        let now = parse_rotation(&out).ok_or_else(|| DriverError::Unsupported {
+            op: "rotate".into(),
+            detail: "this device does not say how its screen is turned; turn it by hand".into(),
+        })?;
+        let mut kept = self.rotation.lock().await;
+        self.sh("rotate", &set_rotation("0", if now.turned { "0" } else { "1" }), SHORT).await?;
+        kept.get_or_insert((now.auto, now.user));
+        Ok(())
+    }
+
     async fn screenshot(&self) -> Result<Vec<u8>> {
         self.adb.screenshot(self.serial()).await.map_err(|e| self.map("screenshot", e))
+    }
+
+    async fn film(&self) -> Result<Box<dyn orbit_driver::Film>> {
+        Ok(Box::new(film::start(&self.adb, &self.id).await?))
     }
 
     async fn preview_frame(&self) -> Result<Frame> {
@@ -648,8 +689,48 @@ impl Driver for AndroidDriver {
         if let AgentState::Running(conn) = std::mem::replace(&mut *state, AgentState::Idle) {
             conn.quit().await;
         }
+        drop(state);
+        if let Some((auto, user)) = self.rotation.lock().await.take() {
+            self.sh("rotate", &set_rotation(&auto, &user), SHORT).await?;
+        }
         Ok(())
     }
+}
+
+/// The rotation settings, then the screen's natural and current size.
+const ROTATION_PROBE: &str = "settings get system accelerometer_rotation; settings get system user_rotation; \
+     dumpsys window displays | grep -m1 'init='";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Rotation {
+    /// `1` when the screen follows the way the device is held.
+    auto: String,
+    user: String,
+    /// Not in the direction the device was made for.
+    turned: bool,
+}
+
+/// Reads the answer to [`ROTATION_PROBE`], e.g. `1`, `0`, `init=1080x2424 420dpi cur=2424x1080 …`.
+fn parse_rotation(out: &str) -> Option<Rotation> {
+    let mut lines = out.lines().map(str::trim);
+    // A setting never changed reads `null`.
+    let digit = |s: &str, default: &str| match s {
+        "0" | "1" | "2" | "3" => s.to_string(),
+        _ => default.to_string(),
+    };
+    let auto = digit(lines.next()?, "1");
+    let user = digit(lines.next()?, "0");
+    let sizes = lines.find(|l| l.contains("init="))?;
+    let upright = |key: &str| {
+        let (w, h) = sizes.split_whitespace().find_map(|f| f.strip_prefix(key))?.split_once('x')?;
+        Some(h.parse::<u32>().ok()? >= w.parse::<u32>().ok()?)
+    };
+    Some(Rotation { auto, user, turned: upright("init=")? != upright("cur=")? })
+}
+
+/// The shell command for both rotation settings.
+fn set_rotation(auto: &str, user: &str) -> String {
+    format!("settings put system accelerometer_rotation {auto}; settings put system user_rotation {user}")
 }
 
 /// Discover Android devices with their details. Details are fetched concurrently.
@@ -688,6 +769,21 @@ pub async fn list_devices(adb: &Adb) -> std::result::Result<Vec<DeviceInfo>, Adb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_is_read_from_the_settings_and_the_screen_size() {
+        let r = |auto: &str, user: &str, turned| Some(Rotation { auto: auto.into(), user: user.into(), turned });
+        let up = "1\n0\n    init=1080x2424 420dpi cur=1080x2424 app=1080x2361 rng=1080x1017-2424x2361\n";
+        assert_eq!(parse_rotation(up), r("1", "0", false));
+        assert_eq!(parse_rotation("0\r\n1\r\n init=1080x2424 420dpi cur=2424x1080 app=1\r\n"), r("0", "1", true));
+        // A tablet made to lie on its side, with settings never changed.
+        assert_eq!(parse_rotation("null\nnull\ninit=2560x1600 320dpi cur=2560x1600"), r("1", "0", false));
+        assert_eq!(parse_rotation("1\n0\n"), None);
+        assert_eq!(
+            set_rotation("1", "0"),
+            "settings put system accelerometer_rotation 1; settings put system user_rotation 0"
+        );
+    }
 
     #[test]
     fn package_names_are_validated() {

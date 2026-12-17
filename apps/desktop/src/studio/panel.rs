@@ -286,7 +286,18 @@ impl Studio {
                 .gap_3()
                 .py(px(1.))
                 .child(div().flex_none().text_color(c(FAINT)).child(format!("{:02}:{:02}", secs / 60, secs % 60)))
-                .child(div().flex_1().min_w_0().text_color(c(line.color)).child(line.text.clone()));
+                .child(div().flex_1().min_w_0().text_color(c(line.color)).child(message(i, line, cx)))
+                .children(line.files.first().map(|(_, file)| {
+                    let file = file.clone();
+                    div()
+                        .id(("show-saved", i))
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(c(FAINT))
+                        .hover(|s| s.text_color(c(TEXT)))
+                        .child("Show in folder")
+                        .on_click(move |_, _, cx| cx.reveal_path(&file))
+                }));
             col = col.child(self.row(i, content, cx));
         }
         col
@@ -463,4 +474,26 @@ impl Studio {
         }
         col
     }
+}
+
+/// A message; the saved files in it open with a click.
+fn message(i: usize, line: &super::LogLine, cx: &mut Context<Studio>) -> gpui::AnyElement {
+    if line.files.is_empty() {
+        return line.text.clone().into_any_element();
+    }
+    let link = gpui::HighlightStyle {
+        color: Some(c(ACCENT)),
+        underline: Some(gpui::UnderlineStyle { thickness: px(1.), ..Default::default() }),
+        ..Default::default()
+    };
+    let (ranges, files): (Vec<_>, Vec<_>) = line.files.iter().cloned().unzip();
+    let text = gpui::StyledText::new(line.text.clone()).with_highlights(ranges.iter().map(|r| (r.clone(), link)));
+    let studio = cx.weak_entity();
+    gpui::InteractiveText::new(("message", i), text)
+        .on_click(ranges, move |n, _, cx| {
+            if let Some(file) = files.get(n) {
+                let _ = studio.update(cx, |s, cx| s.open_saved(file, cx));
+            }
+        })
+        .into_any_element()
 }

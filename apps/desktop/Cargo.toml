@@ -27,12 +27,12 @@ gpui_platform.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
+# For pictures without compression and the window icon (GPUI takes them as an `image`, and links it already).
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 # To ask an X11 desktop whether it can show transparent windows (GPUI links it already).
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13.2"
-# To read the window icon (GPUI takes it as an `image`, and links it already).
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 # Puts the icon and version into the exe.
 [target.'cfg(windows)'.build-dependencies]

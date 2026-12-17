@@ -4084,6 +4084,7 @@ dependencies = [
 name = "orbit-studio"
 version = "0.1.1"
 dependencies = [
+ "image",
  "orbit-adb",
  "orbit-android",
  "orbit-core",

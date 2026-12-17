@@ -19,13 +19,19 @@
 //   GET /keyboard?app=                -> "true"/"false"
 //   GET /hidekeyboard?app=            close the keyboard: its Hide/Done key, else a tap on an
 //                                     empty spot above it (never on a control)
+//   GET /rotate                       turn the screen: upright to its side, and back
 //   GET /screenshot                   -> base64 PNG of the screen (real devices; simctl on simulators)
 //   GET /frame?w=<max px>&q=<0-100>   -> base64 JPEG of the screen, scaled down (live preview)
+//   GET /film/start                   film the screen: pictures joined into an MP4
+//   GET /film/stop                    -> size of the finished video in bytes
+//   GET /film/part?from=&count=       -> base64 of a piece of it
+//   GET /film/drop                    forget it
 //   GET /launch?app=&args=<base64 of NUL-separated arguments>   (re)start an app and wait for it
 //   GET /terminate?app=               stop an app if it runs
 //   GET /quit
 // Errors answer 500 with a one-line message.
 
+import AVFoundation
 import Foundation
 import Network
 import XCTest
@@ -67,6 +73,7 @@ final class Server {
     private var pending: [(String, [String: String], (Int, String) -> Void)] = []
     private let lock = NSLock()
     var done = false
+    private var film: Film?
 
     init(host: String, port: NWEndpoint.Port) throws {
         let params = NWParameters.tcp
@@ -273,6 +280,13 @@ final class Server {
                 }
             }
             throw Failure(description: "the keyboard could not be hidden: it has no Hide or Done key and tapping outside the field did not close it; close it in the flow (e.g. `key: enter`)")
+        case "/rotate":
+            let now = XCUIDevice.shared.orientation
+            // Lying flat says nothing about the screen: then the picture tells.
+            let picture = XCUIScreen.main.screenshot().image.size
+            let onSide = now.isLandscape || (!now.isPortrait && picture.width > picture.height)
+            XCUIDevice.shared.orientation = onSide ? .portrait : .landscapeLeft
+            return ""
         case "/screenshot":
             return XCUIScreen.main.screenshot().pngRepresentation.base64EncodedString()
         case "/frame":
@@ -294,6 +308,23 @@ final class Server {
                 throw Failure(description: "the screen could not be encoded")
             }
             return jpeg.base64EncodedString()
+        case "/film/start":
+            guard film == nil else { throw Failure(description: "the screen is being filmed already; stop that first") }
+            film = try Film()
+            return ""
+        case "/film/stop":
+            guard let film else { throw Failure(description: "nothing is being filmed") }
+            return String(try film.finish())
+        case "/film/part":
+            guard let film else { throw Failure(description: "there is no video") }
+            let file = try FileHandle(forReadingFrom: film.url)
+            defer { try? file.close() }
+            try file.seek(toOffset: UInt64(try num(q, "from")))
+            return (try file.read(upToCount: Int(try num(q, "count"))) ?? Data()).base64EncodedString()
+        case "/film/drop":
+            film?.drop()
+            film = nil
+            return ""
         case "/launch":
             let a = app(q)
             var args: [String] = []
@@ -429,5 +460,126 @@ final class Server {
             node(&out, c, index: i, bundle: bundle, depth: depth + 1)
         }
         out += "</node>"
+    }
+}
+
+/// A video of the screen made of screenshots: about four a second, with a short rest between
+/// them so that requests get their turn.
+final class Film {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-\(UUID().uuidString).mp4")
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let size: CGSize
+    private let began = Date()
+    private let lock = NSLock()
+    private var stopping = false
+    private var ended = false
+    private var finished = false
+
+    init() throws {
+        let first = XCUIScreen.main.screenshot().image
+        let px = CGSize(width: first.size.width * first.scale, height: first.size.height * first.scale)
+        // The encoder wants even sizes.
+        let ratio = min(1, 1280 / max(px.width, px.height))
+        size = CGSize(width: (px.width * ratio / 2).rounded() * 2, height: (px.height * ratio / 2).rounded() * 2)
+        writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: Int(size.width),
+            AVVideoHeightKey: Int(size.height),
+        ])
+        input.expectsMediaDataInRealTime = true
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(size.width),
+            kCVPixelBufferHeightKey as String: Int(size.height),
+        ])
+        writer.add(input)
+        guard writer.startWriting() else {
+            throw Server.Failure(description: "the video cannot be written: \(writer.error?.localizedDescription ?? "unknown")")
+        }
+        writer.startSession(atSourceTime: .zero)
+        add(first)
+        Thread.detachNewThread { [self] in
+            while !flag({ stopping }) {
+                autoreleasepool { add(XCUIScreen.main.screenshot().image) }
+                Thread.sleep(forTimeInterval: 0.08)
+            }
+            lock.lock()
+            ended = true
+            lock.unlock()
+        }
+    }
+
+    private func flag(_ read: () -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return read()
+    }
+
+    /// Append a picture at the present time, fitted into the video (the screen may have turned).
+    private func add(_ image: UIImage) {
+        guard input.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { return }
+        var made: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &made)
+        guard let buffer = made else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let g = CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer), width: Int(size.width), height: Int(size.height),
+            bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) {
+            g.setFillColor(UIColor.black.cgColor)
+            g.fill(CGRect(origin: .zero, size: size))
+            // UIKit draws from the top.
+            g.translateBy(x: 0, y: size.height)
+            g.scaleBy(x: 1, y: -1)
+            let fit = min(size.width / image.size.width, size.height / image.size.height)
+            let shown = CGSize(width: image.size.width * fit, height: image.size.height * fit)
+            UIGraphicsPushContext(g)
+            image.draw(in: CGRect(
+                x: (size.width - shown.width) / 2, y: (size.height - shown.height) / 2,
+                width: shown.width, height: shown.height))
+            UIGraphicsPopContext()
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        adaptor.append(buffer, withPresentationTime: CMTime(seconds: Date().timeIntervalSince(began), preferredTimescale: 600))
+    }
+
+    private func stop() {
+        lock.lock()
+        stopping = true
+        lock.unlock()
+        let limit = Date().addingTimeInterval(5)
+        while !flag({ ended }) && Date() < limit {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    /// End the video and return its size in bytes. Asking again is fine.
+    func finish() throws -> Int {
+        if !finished {
+            finished = true
+            stop()
+            input.markAsFinished()
+            writer.endSession(atSourceTime: CMTime(seconds: Date().timeIntervalSince(began), preferredTimescale: 600))
+            let written = DispatchSemaphore(value: 0)
+            writer.finishWriting { written.signal() }
+            _ = written.wait(timeout: .now() + 20)
+        }
+        guard writer.status == .completed else {
+            throw Server.Failure(description: "the video could not be finished: \(writer.error?.localizedDescription ?? "unknown"); film again")
+        }
+        return (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+    }
+
+    func drop() {
+        if !finished {
+            stop()
+            writer.cancelWriting()
+        }
+        try? FileManager.default.removeItem(at: url)
     }
 }

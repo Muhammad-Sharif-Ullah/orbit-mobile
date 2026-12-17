@@ -2,10 +2,13 @@
 //! device sessions, and the run view model. Kept GUI-free so it is tested like the engine
 //! (`xtask check-engine-deps` enforces it).
 
+pub mod clip;
 pub mod complete;
 pub mod direct;
 pub mod env;
 pub mod files;
+pub mod finger;
+pub mod fullpage;
 pub mod latest;
 pub mod lines;
 pub mod look;
@@ -18,6 +21,8 @@ pub mod record;
 pub mod runview;
 pub mod session;
 pub mod setup;
+pub mod shortcuts;
+pub mod shot;
 pub mod status;
 pub mod text;
 pub mod timing;

@@ -293,6 +293,40 @@ pub fn folder_when_opened(cwd: &Path, exe: &Path, home: &Path, recent: &[PathBuf
     Some(recent.iter().find(|p| !no_project(p)).cloned().unwrap_or_else(|| home.join("Orbit")))
 }
 
+/// A new empty file `<folder>/<name>-<number>.<ext>` in `project`, with the first free number.
+pub fn next_file(project: &Path, folder: &str, name: &str, ext: &str) -> Result<PathBuf, String> {
+    let dir = project.join(folder);
+    let failed = |e: std::io::Error| format!("could not save in {}: {e}; open another project folder", dir.display());
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    let name: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    let name = name.trim_matches('-');
+    let name = if name.is_empty() { "device" } else { name };
+    for n in 1..=u32::MAX {
+        let file = dir.join(format!("{name}-{n}.{ext}"));
+        // Never over an older file, also when two are made at once.
+        match std::fs::File::create_new(&file) {
+            Ok(_) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    Err(format!("{} is full; move some files away", dir.display()))
+}
+
+/// Where `text` names one of `files`, in order: what a click there opens.
+pub fn named_in(text: &str, files: &[PathBuf]) -> Vec<(std::ops::Range<usize>, PathBuf)> {
+    let mut found: Vec<_> = files
+        .iter()
+        .filter_map(|f| {
+            let name = f.display().to_string();
+            text.find(&name).map(|at| (at..at + name.len(), f.clone()))
+        })
+        .collect();
+    found.sort_by_key(|(r, _)| r.start);
+    found.dedup_by_key(|(r, _)| r.start);
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +461,17 @@ mod tests {
         let moved_dir = move_into(&folder, &trash).unwrap();
         assert!(moved_dir.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_files_are_found_in_a_message() {
+        let a = PathBuf::from("/p/recordings/iPad mini-1.mp4");
+        let b = PathBuf::from("/p/recordings/iPad mini-2.mp4");
+        let text = format!("video saved: {}, {} (2 parts)", a.display(), b.display());
+        let found = named_in(&text, &[b.clone(), a.clone(), PathBuf::from("/p/other.png")]);
+        let names: Vec<_> = found.iter().map(|(r, p)| (&text[r.clone()], p.clone())).collect();
+        assert_eq!(names, [("/p/recordings/iPad mini-1.mp4", a.clone()), ("/p/recordings/iPad mini-2.mp4", b)]);
+        // Only what Orbit saved: any other path in a message stays text.
+        assert_eq!(named_in("the app says /etc/hosts", &[a]), []);
     }
 }

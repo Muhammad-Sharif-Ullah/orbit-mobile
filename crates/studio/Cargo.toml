@@ -17,6 +17,7 @@ orbit-adb.workspace = true
 orbit-android.workspace = true
 orbit-ios.workspace = true
 orbit-mock.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "rt", "process"] }
 tokio-util.workspace = true

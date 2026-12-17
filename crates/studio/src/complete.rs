@@ -94,6 +94,8 @@ fn step_detail(key: &str) -> &'static str {
         "set" => "set a variable",
         "script" => "run a script",
         "screenshot" => "save a picture",
+        "start_video" => "film from here on",
+        "stop_video" => "save the video",
         "fail" => "stop with an error",
         "log" => "write to the output",
         _ => "step",
@@ -112,7 +114,18 @@ fn option_detail(key: &str) -> &'static str {
 
 /// `launch` and the like stand alone; the others need a value.
 fn stands_alone(key: &str) -> bool {
-    matches!(key, "launch" | "stop" | "clear_data" | "back" | "home" | "hide_keyboard" | "screenshot")
+    matches!(
+        key,
+        "launch"
+            | "stop"
+            | "clear_data"
+            | "back"
+            | "home"
+            | "hide_keyboard"
+            | "screenshot"
+            | "start_video"
+            | "stop_video"
+    )
 }
 
 fn suggestion(label: &str, detail: &str, insert: impl Into<String>) -> Suggestion {

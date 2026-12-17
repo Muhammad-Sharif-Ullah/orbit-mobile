@@ -18,6 +18,8 @@ pub enum Menu {
     /// Next to Run Test.
     Run,
     Project,
+    /// The camera button next to the device.
+    Shot,
     /// A file or folder in the explorer (`true` for a folder).
     Entry(PathBuf, bool),
     /// Empty space in the explorer: the project folder itself.
@@ -48,6 +50,9 @@ pub enum Action {
     Save,
     /// Show taps and scrolls while the open flow runs, or not.
     Touches(bool),
+    Screenshot(orbit_studio::shot::Extent),
+    /// Film each run from now on, or not.
+    FilmRuns(bool),
 }
 
 enum Row {
@@ -71,6 +76,22 @@ fn item(label: impl Into<String>, action: Action) -> Row {
 impl Studio {
     pub(super) fn open_menu(&mut self, menu: Menu, at: GPoint<Pixels>, cx: &mut Context<Self>) {
         self.menu = Some((menu, at));
+        cx.notify();
+    }
+
+    /// The two kinds of screenshot.
+    pub fn show_shot_menu(&mut self, at: GPoint<Pixels>, cx: &mut Context<Self>) {
+        self.open_menu(Menu::Shot, at, cx);
+    }
+
+    /// The menu next to Run Test, for a picture.
+    #[cfg(feature = "pictures")]
+    pub fn show_run_menu(&mut self, cx: &mut Context<Self>) {
+        self.open_menu(Menu::Run, gpui::point(px(900.), px(50.)), cx);
+    }
+
+    pub fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
         cx.notify();
     }
 
@@ -128,11 +149,29 @@ impl Studio {
                 rows.extend([
                     Row::Separator,
                     row("Show taps and scrolls".into(), "in this file", shown, idle, Action::Touches(!shown)),
+                    row("Record video".into(), "one per flow", self.film_runs, idle, Action::FilmRuns(!self.film_runs)),
                     Row::Separator,
                     row("Open…".into(), "", false, idle, Action::Open),
                     row("Save".into(), "⌘S", false, true, Action::Save),
                 ]);
                 rows
+            }
+            Menu::Shot => {
+                use orbit_studio::shot::Extent;
+                let row = |label: &str, hint: &str, extent| Row::Item {
+                    label: label.into(),
+                    hint: hint.into(),
+                    icon: None,
+                    check: false,
+                    danger: false,
+                    enabled: !self.shooting,
+                    action: Action::Screenshot(extent),
+                };
+                vec![
+                    Row::Title("SCREENSHOT".into()),
+                    row("Visible screen", "as it is now", Extent::Screen),
+                    row("Full page", "scrolls down to the end", Extent::Page),
+                ]
             }
             Menu::Project => {
                 let mut rows = vec![Row::Title("RECENT PROJECTS".into())];
@@ -212,10 +251,6 @@ impl Studio {
     /// The open menu and the invisible layer that closes it, drawn above everything.
     pub(super) fn menu_layer(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some((menu, at)) = &self.menu else { return Vec::new() };
-        let close = |s: &mut Self, cx: &mut Context<Self>| {
-            s.menu = None;
-            cx.notify();
-        };
         let shield = div()
             .id("menu-shield")
             .absolute()
@@ -223,8 +258,8 @@ impl Studio {
             .left_0()
             .size_full()
             .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| close(s, cx)))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |s, _, _, cx| close(s, cx)));
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| s.close_menu(cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, _, _, cx| s.close_menu(cx)));
         let mut list = div()
             .id("menu")
             .occlude()
@@ -294,6 +329,8 @@ impl Studio {
         use orbit_studio::files;
         match action {
             Action::SelectDevice(i) => self.select_device(i, cx),
+            Action::FilmRuns(on) => self.film_runs = on,
+            Action::Screenshot(extent) => self.take_screenshot(extent, cx),
             Action::RescanDevices => self.rescan(cx),
             Action::ShowDevices => self.go(Page::Devices, cx),
             Action::OpenProject(dir) => self.open_project(dir, cx),

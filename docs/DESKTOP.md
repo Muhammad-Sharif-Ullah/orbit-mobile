@@ -70,7 +70,13 @@ the next start, and so is what is folded.
   changes, and before a click is recorded on a changed picture, so the selector always
   names what was clicked. The header shows the device and an always-visible fps badge
   ("paused Ns" when the picture is old). Next to the picture: Back, Home, Enter, Type text (opens
-  a box under it), Hide keyboard and Refresh. In **Interact**, clicks, long
+  a box under it), Hide keyboard, Refresh, Turn the screen and Screenshot (the visible
+  screen, or the full page: Orbit scrolls down and joins the pictures; saved in the project's
+  `screenshots` folder and copied). Turning is not recorded: flows have no step for it.
+  **Record a video** films the device until you press it again; each video is its own file in the
+  project's `recordings` folder. While recording a flow it also adds `start_video` and
+  `stop_video`. **Record video** in the menu next to Run Test films every run, one file per flow.
+  Save a video before you quit Orbit, or it is lost. In **Interact**, clicks, long
   presses, drags, scrolls, your keyboard (⌘V pastes) and the buttons beside the picture use the
   device, and nothing is added to the flow; in Inspect those buttons are not recorded either.
   In **Inspect**, hovering outlines
@@ -195,3 +201,18 @@ come back in 9 more runs. `--no-ios` hides simulators.
   `--features pictures`) saves pictures of the windows for a person to check.
 - Side by side reads each device's picture about four times a second. It was tested with simulated
   devices only.
+
+## Live touch and the moving picture
+
+In **Interact**, clicks, drags and scrolling reach simulators and Android devices while they
+happen: Orbit holds a finger on the screen that follows the mouse (`studio::finger`). Record still
+gathers a scroll into one swipe, because a flow needs a step it can repeat, and so do real iPhones
+and iPads and a simulator on its side. The element tree is read once the screen rests: each read
+makes the app on the device pause. A simulator's picture comes as plain pixels, up to 60 a second.
+
+## Shortcuts and saved files
+
+Every action of the window has a key; **Settings › Keyboard shortcuts** lists them from the table
+the window itself uses (`studio::shortcuts`). On Windows and Linux, Ctrl takes the place of ⌘.
+In the Output panel, a click on a saved picture or video opens it, and **Show in folder** shows
+where it is. Only files Orbit saved in this session are links.

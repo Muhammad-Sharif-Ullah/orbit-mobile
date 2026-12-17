@@ -14,6 +14,7 @@
 //! shipped. Coordinates are in points, the unit XCUITest uses; screenshots are in pixels.
 
 mod devicectl;
+mod film;
 mod http;
 mod runner;
 mod setup;
@@ -22,12 +23,14 @@ mod simframes;
 mod start_once;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use orbit_core::{DeviceId, DeviceInfo, Hierarchy, Platform, Point};
 use orbit_driver::{
-    Driver, DriverError, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result, SystemAlert,
+    Driver, DriverError, FingerPhase, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result,
+    SystemAlert,
 };
 
 pub use devicectl::{Device, list_devices, open_settings};
@@ -129,6 +132,8 @@ fn still_starting(error: &str) -> bool {
 const ALERT_HOSTS: [&str; 2] = [SPRINGBOARD, "com.apple.SafariViewService"];
 /// Live-preview frames are scaled to this width (pixels).
 const PREVIEW_WIDTH: u32 = 720;
+/// The same for a screen on its side, which is wider than it is high.
+const PREVIEW_WIDTH_ON_SIDE: u32 = 1200;
 const SHORT: Duration = Duration::from_secs(15);
 const LONG: Duration = Duration::from_secs(60);
 /// How long a launched app may take to come to the front, and how often it is asked again.
@@ -148,6 +153,11 @@ pub struct IosDriver {
     app: Arc<std::sync::Mutex<String>>,
     /// Simulators: the fast framebuffer stream for the live preview.
     frames: Arc<tokio::sync::Mutex<FastPreview>>,
+    /// The app was on its side when its tree was last read.
+    on_side: Arc<AtomicBool>,
+    film: film::FilmSlot,
+    /// The simulator takes live touches.
+    touch_ready: Arc<AtomicBool>,
 }
 
 /// State of a simulator's framebuffer stream.
@@ -170,6 +180,9 @@ impl IosDriver {
             runner: Arc::default(),
             app: Arc::new(std::sync::Mutex::new(SPRINGBOARD.to_string())),
             frames: Arc::new(tokio::sync::Mutex::new(FastPreview::default())),
+            on_side: Arc::default(),
+            film: Arc::default(),
+            touch_ready: Arc::default(),
         }
     }
 
@@ -411,7 +424,12 @@ impl Driver for IosDriver {
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                other => return other,
+                other => {
+                    if let Ok(h) = &other {
+                        self.on_side.store(h.screen.width > h.screen.height, Ordering::Relaxed);
+                    }
+                    return other;
+                }
             }
         }
     }
@@ -434,6 +452,24 @@ impl Driver for IosDriver {
         let path =
             format!("/swipe?x1={}&y1={}&x2={}&y2={}&ms={}", from.x, from.y, to.x, to.y, duration.as_millis().max(1));
         self.helper("swipe", &path, SHORT + duration).await.map(|_| ())
+    }
+
+    fn has_finger(&self) -> bool {
+        // On its side, the framebuffer and its touches stay upright.
+        self.touch_ready.load(Ordering::Relaxed) && !self.on_side.load(Ordering::Relaxed)
+    }
+
+    async fn finger(&self, phase: FingerPhase, x: f32, y: f32) -> Result<()> {
+        let what = match phase {
+            FingerPhase::Down => 'D',
+            FingerPhase::Move => 'M',
+            FingerPhase::Up => 'U',
+        };
+        let frames = self.frames.lock().await;
+        if frames.stream.as_ref().is_some_and(|s| s.touch(format!("{what} {x:.5} {y:.5}\n"))) {
+            return Ok(());
+        }
+        Err(self.cmd_err("live touch", "the connection to the simulator's screen ended; try again"))
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -480,6 +516,10 @@ impl Driver for IosDriver {
         self.helper("hide_keyboard", &format!("/hidekeyboard?{}", self.app_query()), LONG).await.map(|_| ())
     }
 
+    async fn rotate(&self) -> Result<()> {
+        self.helper("rotate", "/rotate", LONG).await.map(|_| ())
+    }
+
     async fn screenshot(&self) -> Result<Vec<u8>> {
         if self.device().is_some() {
             let b64 = self.helper("screenshot", "/screenshot", LONG).await?;
@@ -494,15 +534,27 @@ impl Driver for IosDriver {
         png
     }
 
+    async fn film(&self) -> Result<Box<dyn orbit_driver::Film>> {
+        // The helper's way can be tried on a simulator too.
+        if self.device().is_some() || std::env::var_os("ORBIT_IOS_FILM_BY_HELPER").is_some() {
+            return Ok(Box::new(film::helper(self.clone()).await?));
+        }
+        Ok(Box::new(film::simulator(self.clone()).await?))
+    }
+
     async fn preview_frame(&self) -> Result<Frame> {
+        // A simulator's framebuffer is always upright: on its side the picture would not match.
+        let on_side = self.on_side.load(Ordering::Relaxed);
         if self.device().is_none()
+            && !on_side
             && let Some(frame) = self.fast_frame().await
         {
             return Ok(frame);
         }
+        let width = if on_side { PREVIEW_WIDTH_ON_SIDE } else { PREVIEW_WIDTH };
         // The helper's scaled JPEG: ~0.2 s on a simulator, against ~0.45 s for `simctl io
         // screenshot` (a new process and a full-size image each time).
-        let b64 = self.helper("preview_frame", &format!("/frame?w={PREVIEW_WIDTH}&q=70"), SHORT).await?;
+        let b64 = self.helper("preview_frame", &format!("/frame?w={width}&q=70"), SHORT).await?;
         let bytes = orbit_core::base64_decode(&b64).map_err(|e| self.cmd_err("preview_frame", e))?;
         Ok(Frame { bytes, format: FrameFormat::Jpeg })
     }
@@ -591,6 +643,7 @@ impl Driver for IosDriver {
 
     async fn close(&self) -> Result<()> {
         self.frames.lock().await.stream = None;
+        film::rescue(self).await;
         if let Some(r) = self.runner.take().await {
             r.stop().await;
         }
@@ -661,10 +714,20 @@ impl IosDriver {
                 let started = async {
                     let bin = self.host.simframes().await?;
                     let dev = simctl::developer_dir().await?;
-                    Ok::<_, String>(simframes::Stream::start(bin, self.udid(), &dev, PREVIEW_WIDTH))
+                    Ok::<_, String>(simframes::Stream::start(
+                        bin,
+                        self.udid(),
+                        &dev,
+                        PREVIEW_WIDTH,
+                        Arc::clone(&self.touch_ready),
+                    ))
                 };
                 match started.await {
-                    Ok(stream) => st.stream = Some(stream),
+                    Ok(stream) => {
+                        st.stream = Some(stream);
+                        // A new stream counts from the start.
+                        st.served = 0;
+                    }
                     Err(_) => {
                         st.retry_at = Some(std::time::Instant::now() + Duration::from_secs(300));
                         return None;
@@ -681,10 +744,11 @@ impl IosDriver {
         }
         let latest = rx.borrow().clone();
         match latest {
-            simframes::Latest::Frame(bytes, n) => {
+            simframes::Latest::Frame(p, n) => {
                 let mut st = self.frames.lock().await;
                 st.served = st.served.max(n);
-                Some(Frame { bytes: bytes.as_ref().clone(), format: FrameFormat::Jpeg })
+                let format = FrameFormat::Bgra { width: p.width, height: p.height };
+                Some(Frame { bytes: p.pixels.clone(), format })
             }
             _ => None,
         }

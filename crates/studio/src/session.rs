@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use orbit_core::{DeviceInfo, DeviceStatus, Hierarchy, Platform};
@@ -38,7 +38,7 @@ const SETTLE_BUDGET: Duration = Duration::from_secs(3);
 /// a screen that never settles is shown as it is after [`SETTLE_BUDGET`].
 pub async fn snapshot(driver: Arc<dyn Driver>, timeout: Duration) -> Snapshot {
     let t = Instant::now();
-    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref())).await;
+    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref(), &AtomicBool::new(false))).await;
     let ht = t.elapsed();
     let hierarchy = match tree {
         Ok(Ok(h)) => Ok(h),
@@ -51,9 +51,11 @@ pub async fn snapshot(driver: Arc<dyn Driver>, timeout: Duration) -> Snapshot {
 }
 
 /// Only the element tree (settled, as in [`snapshot`]); the picture comes from [`frame`].
-pub async fn tree(driver: Arc<dyn Driver>, timeout: Duration) -> Snapshot {
+/// Once `hurry` is set, the read under way is the last one: the person uses the device, and each
+/// read makes its app pause.
+pub async fn tree(driver: Arc<dyn Driver>, timeout: Duration, hurry: Arc<AtomicBool>) -> Snapshot {
     let t = Instant::now();
-    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref())).await;
+    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref(), &hurry)).await;
     let hierarchy = match tree {
         Ok(Ok(h)) => Ok(h),
         Ok(Err(e)) => Err(e.to_string()),
@@ -72,12 +74,16 @@ pub async fn frame(driver: Arc<dyn Driver>, timeout: Duration) -> Result<(orbit_
     }
 }
 
-async fn settled_hierarchy(driver: &dyn Driver) -> orbit_driver::Result<orbit_core::Hierarchy> {
+async fn settled_hierarchy(driver: &dyn Driver, hurry: &AtomicBool) -> orbit_driver::Result<orbit_core::Hierarchy> {
     let started = Instant::now();
     let mut tracker = orbit_runner::SettleTracker::default();
     loop {
         let h = driver.hierarchy().await?;
-        if tracker.observe(&h) || driver.hierarchy_is_settled() || started.elapsed() >= SETTLE_BUDGET {
+        if tracker.observe(&h)
+            || driver.hierarchy_is_settled()
+            || hurry.load(Ordering::Relaxed)
+            || started.elapsed() >= SETTLE_BUDGET
+        {
             return Ok(h);
         }
         tokio::time::sleep(Duration::from_millis(80)).await;

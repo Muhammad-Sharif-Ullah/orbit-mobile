@@ -92,9 +92,7 @@ pub async fn devices(json: bool, health: bool, ui: Ui) -> anyhow::Result<u8> {
         return Ok(EXIT_PASS);
     }
     if rows.is_empty() {
-        eprintln!(
-            "No devices. Connect a phone with USB debugging on, start an emulator, or boot an iOS simulator, then run `orbit devices` again."
-        );
+        eprintln!("{}", no_devices(std::env::consts::OS));
         return Ok(EXIT_INFRA);
     }
     for (info, h) in &rows {
@@ -358,4 +356,17 @@ pub async fn inspect(device: Option<&str>, mock: Option<&Path>, json: bool, all:
         println!("{indent}{}{flags}{sel}", e.describe());
     }
     Ok(EXIT_PASS)
+}
+
+/// What to do when nothing is connected, for this computer.
+fn no_devices(os: &str) -> String {
+    let mut out = String::from("No devices. How to connect one:\n");
+    for g in orbit_studio::setup::connect_guides(os) {
+        out.push_str(&format!("\n{}\n", g.title));
+        for (i, s) in g.steps.iter().enumerate() {
+            let mark = if g.works { format!("{}.", i + 1) } else { "!".into() };
+            out.push_str(&format!("  {mark} {}\n", s.replace("Press Refresh Devices", "Run `orbit devices` again")));
+        }
+    }
+    out
 }

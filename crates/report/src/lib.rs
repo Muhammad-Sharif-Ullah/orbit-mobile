@@ -403,7 +403,7 @@ main{max-width:1100px;margin:0 auto;padding:24px}h1{font-size:20px;margin:0 0 4p
 .totals{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0 24px}.tile{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px;min-width:96px}
 .tile b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
 .s-passed{color:var(--pass)}.s-failed{color:var(--fail)}.s-flaky,.s-warned{color:var(--flaky)}.s-error{color:var(--err)}.s-skipped,.s-cancelled{color:var(--skip)}
-details{border:1px solid var(--line);border-radius:8px;margin:8px 0;background:var(--card)}summary{cursor:pointer;padding:10px 14px;display:flex;gap:12px;align-items:baseline}
+.film{display:inline-block;margin:10px 14px;font-size:12px}.film video{display:block;max-height:420px;max-width:100%;border-radius:8px;background:#000;margin-bottom:4px}details{border:1px solid var(--line);border-radius:8px;margin:8px 0;background:var(--card)}summary{cursor:pointer;padding:10px 14px;display:flex;gap:12px;align-items:baseline}
 summary .name{font-weight:600;flex:1}.badge{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.03em}
 .msg{margin:0 14px 10px;padding:8px 10px;border-left:3px solid var(--fail);background:var(--bg);white-space:pre-wrap;font-family:ui-monospace,Menlo,monospace;font-size:12px}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:4px 14px;border-top:1px solid var(--line);vertical-align:top}
@@ -513,6 +513,14 @@ pub fn html(summary: &Summary, meta: &RunMeta, dir: &Path) -> String {
                     );
                 }
                 h.push_str("</table>");
+            }
+            for p in r.artifacts.iter().filter(|p| p.extension().is_some_and(|e| e == "mp4")) {
+                let src = escape(&rel(p, dir));
+                let name = escape(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                let _ = write!(
+                    h,
+                    "<figure class=\"film\"><video src=\"{src}\" controls preload=\"metadata\"></video><figcaption><a href=\"{src}\">{name}</a></figcaption></figure>"
+                );
             }
             let m = &r.metrics;
             let _ = write!(

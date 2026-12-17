@@ -210,8 +210,55 @@ impl Studio {
                         }),
                     )
                     .size(px(34.)),
-                ),
+                )
+                .child(line())
+                .child(
+                    icon_button(
+                        "tool-rotate",
+                        "Turn the screen",
+                        Icon::Rotate,
+                        on,
+                        cx.listener(|s, _: &ClickEvent, _, cx| s.rotate(cx)),
+                    )
+                    .size(px(34.)),
+                )
+                .child(
+                    icon_button(
+                        "tool-screenshot",
+                        "Take a screenshot",
+                        Icon::Camera,
+                        on && !self.shooting,
+                        cx.listener(|s, ev: &ClickEvent, _, cx| {
+                            let at = ev.position() + gpui::point(px(-250.), px(18.));
+                            s.show_shot_menu(at, cx);
+                        }),
+                    )
+                    .size(px(34.)),
+                )
+                .child(self.film_button(cx)),
         )
+    }
+
+    /// Starts a video of the device; while it records, stops it and shows how long it is.
+    fn film_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let since = self.filming.as_ref().map(|f| f.since.elapsed().as_secs());
+        let (glyph, label) = match since {
+            Some(_) => (Icon::StopVideo, "Stop and save the video"),
+            None => (Icon::Video, "Record a video"),
+        };
+        let can = since.is_some() || (self.device().is_some() && !self.film_busy);
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                icon_button("tool-video", label, glyph, can, cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_film(cx)))
+                    .size(px(34.))
+                    .when(since.is_some(), |d| d.bg(alpha(FAIL, 0.3))),
+            )
+            .children(since.map(|t| {
+                div().pb(px(3.)).text_size(px(10.)).text_color(c(FAIL)).child(format!("{}:{:02}", t / 60, t % 60))
+            }))
     }
 
     fn type_field(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -284,6 +331,10 @@ impl Studio {
             .child(measure)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|s, ev: &gpui::MouseUpEvent, _, _| s.lift_finger(ev.position)),
+            )
             .on_mouse_move(cx.listener(Self::on_move))
             .on_scroll(cx.listener(Self::on_wheel));
         if self.showing_setup() {

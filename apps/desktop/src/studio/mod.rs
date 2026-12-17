@@ -27,7 +27,7 @@ use gpui::{
     PathPromptOptions, Pixels, Point as GPoint, RenderImage, Window, div, prelude::*, px,
 };
 use orbit_core::{Bounds as DBounds, DeviceStatus, FlowStatus, Hierarchy, Point, StepStatus};
-use orbit_driver::Key;
+use orbit_driver::{FingerPhase, Key};
 use orbit_flow::FlowDoc;
 use orbit_scheduler::{DeviceSlot, SchedulerConfig, Strategy, expand, run_all};
 use orbit_studio::direct::Direct;
@@ -99,6 +99,8 @@ struct LogLine {
     at: Duration,
     text: String,
     color: crate::theme::Role,
+    /// The saved files it names, and where.
+    files: Vec<(std::ops::Range<usize>, PathBuf)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +167,7 @@ pub struct Studio {
     /// Bumped per screenshot; a decode that finishes after a newer one started is dropped.
     image_gen: u64,
     /// The picture being decoded, and the newest one that came meanwhile.
-    decoding: orbit_studio::latest::Latest<(Vec<u8>, ImageFormat)>,
+    decoding: orbit_studio::latest::Latest<orbit_driver::Frame>,
     /// When each of the recent new frames was shown (for the frame rate in the header).
     shown_frames: std::collections::VecDeque<Instant>,
     /// The highest frame rate seen (self-test report).
@@ -174,6 +176,16 @@ pub struct Studio {
     /// is read again only when the picture changed.
     frame_hash: u64,
     tree_frame_hash: u64,
+    frame_changed_at: Instant,
+    /// Tells the tree read under way to end soon.
+    hurry: Arc<std::sync::atomic::AtomicBool>,
+    /// The finger that follows the mouse, and the device it is on.
+    finger: Option<(orbit_core::DeviceId, orbit_studio::finger::Finger)>,
+    /// The mouse button holds it down.
+    finger_down: bool,
+    scroller: orbit_studio::finger::Scroller,
+    /// The wheel turned within the last moment.
+    scrolling: bool,
     /// Clicks, keys and steps the user made that are not handled yet.
     waiting: Waiting,
     /// Steps started by a click, a key or Run Step that have not finished.
@@ -190,7 +202,7 @@ pub struct Studio {
     picked: Option<usize>,
     /// The element the last recorded action hit, boxed for a moment.
     tap_mark: Option<TapMark>,
-    mode: Mode,
+    pub mode: Mode,
     page: Page,
     pub sizes: Panels,
     /// The preview's width when it was last drawn.
@@ -201,6 +213,14 @@ pub struct Studio {
     root_open: bool,
     /// The box for typing on the device shows.
     type_open: bool,
+    /// A screenshot is being taken.
+    shooting: bool,
+    /// The video being recorded with the button.
+    filming: Option<Filming>,
+    /// A video is starting or being saved.
+    film_busy: bool,
+    /// Film every run (the Run menu).
+    film_runs: bool,
     /// The device is shown in a window of its own, which may stay on top.
     own_window: Option<gpui::AnyWindowHandle>,
     own_opening: bool,
@@ -257,12 +277,14 @@ pub struct Studio {
     history: Vec<pages::RunRecord>,
     pub bottom: BottomTab,
     /// The folder shown in the Test Explorer, its flow files, and the last result per file.
-    root: PathBuf,
+    pub root: PathBuf,
     files: Vec<PathBuf>,
     file_status: std::collections::HashMap<PathBuf, FlowStatus>,
     search: String,
     search_focus: FocusHandle,
     log: Vec<LogLine>,
+    /// Pictures and videos saved since the window opened: messages about them open them.
+    saved: Vec<PathBuf>,
     last_logged: String,
     opened_at: Instant,
     press: Option<(Point, Instant)>,
@@ -359,6 +381,12 @@ impl Studio {
             peak_fps: 0,
             frame_hash: 0,
             tree_frame_hash: 0,
+            frame_changed_at: Instant::now(),
+            hurry: Arc::default(),
+            finger: None,
+            finger_down: false,
+            scroller: Default::default(),
+            scrolling: false,
             waiting: Waiting::default(),
             steps_running: 0,
             wheel: None,
@@ -376,6 +404,10 @@ impl Studio {
             waking: Cell::new(None),
             root_open: true,
             type_open: false,
+            shooting: false,
+            filming: None,
+            film_busy: false,
+            film_runs: false,
             own_window: None,
             own_opening: false,
             pinned: false,
@@ -419,6 +451,7 @@ impl Studio {
             file_status: std::collections::HashMap::new(),
             search: String::new(),
             search_focus: cx.focus_handle(),
+            saved: Vec::new(),
             log: Vec::new(),
             last_logged: String::new(),
             opened_at: Instant::now(),
@@ -564,7 +597,8 @@ impl Studio {
         // During setup the helper may start for minutes (giving up here does not end that):
         // look again often instead of waiting.
         let limit = Duration::from_secs(if self.showing_setup() { 5 } else { 30 });
-        let task = self.rt.spawn(orbit_studio::session::tree(driver, limit));
+        self.hurry = Arc::default();
+        let task = self.rt.spawn(orbit_studio::session::tree(driver, limit, Arc::clone(&self.hurry)));
         cx.spawn(async move |this, cx| {
             let snap = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -586,7 +620,8 @@ impl Studio {
     fn set_snapshot(&mut self, snap: Snapshot, cx: &mut Context<Self>) {
         if let Some(png) = snap.png.clone().filter(|p| p.len() > 100) {
             let hash = hash_bytes(&png);
-            self.show_frame(png, ImageFormat::Png, hash, cx);
+            let frame = orbit_driver::Frame { bytes: png, format: orbit_driver::FrameFormat::Png };
+            self.show_frame(frame, hash, cx);
         }
         if let Err(e) = &snap.hierarchy {
             self.status = format!("screen picture only: {e}");
@@ -605,32 +640,32 @@ impl Studio {
 
     /// Show a new picture without a blank frame: the old one stays until the new one is
     /// decoded (off the UI thread); an unchanged picture is not decoded again.
-    fn show_frame(&mut self, bytes: Vec<u8>, format: ImageFormat, hash: u64, cx: &mut Context<Self>) {
+    fn show_frame(&mut self, frame: orbit_driver::Frame, hash: u64, cx: &mut Context<Self>) {
         if self.image.as_ref().is_some_and(|(_, old)| *old == hash) {
             return;
         }
-        if let Some((bytes, format)) = self.decoding.offer(hash, (bytes, format)) {
-            self.decode(bytes, format, hash, cx);
+        if let Some(frame) = self.decoding.offer(hash, frame) {
+            self.decode(frame, hash, cx);
         }
     }
 
-    fn decode(&mut self, bytes: Vec<u8>, format: ImageFormat, hash: u64, cx: &mut Context<Self>) {
+    fn decode(&mut self, frame: orbit_driver::Frame, hash: u64, cx: &mut Context<Self>) {
         let generation = self.image_gen;
         let svg = cx.svg_renderer();
-        let decode = cx.background_executor().spawn(async move { Image::from_bytes(format, bytes).to_image_data(svg) });
+        let decode = cx.background_executor().spawn(async move { picture_of(frame, svg) });
         cx.spawn(async move |this, cx| {
             let decoded = decode.await;
             let _ = this.update(cx, |s, cx| {
                 if s.image_gen != generation {
-                    if let Ok(decoded) = decoded {
+                    if let Some(decoded) = decoded {
                         cx.drop_image(decoded, None);
                     }
                     return;
                 }
-                if let Some((hash, (bytes, format))) = s.decoding.done() {
-                    s.decode(bytes, format, hash, cx);
+                if let Some((hash, frame)) = s.decoding.done() {
+                    s.decode(frame, hash, cx);
                 }
-                let Ok(decoded) = decoded else { return };
+                let Some(decoded) = decoded else { return };
                 if let Some(mark) = &mut s.tap_mark {
                     mark.screen_changed();
                 }
@@ -652,26 +687,32 @@ impl Studio {
     }
 
     /// A new live-preview frame arrived: show it; read the tree again when the picture changed.
-    fn take_frame(&mut self, frame: orbit_driver::Frame, cx: &mut Context<Self>) {
+    fn take_frame(&mut self, frame: orbit_driver::Frame, hash: u64, cx: &mut Context<Self>) {
         if frame.bytes.len() <= 100 {
             return; // simulated phones draw a wireframe instead
         }
-        let hash = hash_bytes(&frame.bytes);
-        self.frame_hash = hash;
-        let format = match frame.format {
-            orbit_driver::FrameFormat::Png => ImageFormat::Png,
-            orbit_driver::FrameFormat::Jpeg => ImageFormat::Jpeg,
-        };
-        self.show_frame(frame.bytes, format, hash, cx);
-        // The screen changed since the tree was read: outlines must follow it.
+        if hash != self.frame_hash {
+            self.frame_hash = hash;
+            self.frame_changed_at = Instant::now();
+        }
+        self.show_frame(frame, hash, cx);
+        // Outlines follow a screen that keeps moving, too. Using the device needs none, and
+        // reading the tree makes the app on the device stutter: there it waits for a still screen.
         let tree_age = self.snapshot_at.map_or(Duration::MAX, |t| t.elapsed());
-        if hash != self.tree_frame_hash && tree_age > Duration::from_millis(600) && self.run_cancel.is_none() {
+        if self.mode != Mode::Interact && tree_age > Duration::from_millis(600) {
+            self.read_changed_screen(cx);
+        }
+    }
+
+    /// Read the tree again if the screen changed since.
+    fn read_changed_screen(&mut self, cx: &mut Context<Self>) {
+        if self.frame_hash != self.tree_frame_hash && self.run_cancel.is_none() && !self.touching() {
             self.refresh(cx);
         }
     }
 
     /// Frames per second actually shown over the last second.
-    pub(super) fn fps(&self) -> usize {
+    pub fn fps(&self) -> usize {
         let now = Instant::now();
         self.shown_frames.iter().filter(|t| now.duration_since(**t) <= Duration::from_secs(1)).count()
     }
@@ -681,7 +722,7 @@ impl Studio {
     }
 
     /// Pictures as fast as the device gives them: one request at a time, back to back (an iOS
-    /// simulator's request waits for the picture to change; Android answers at once, so those
+    /// simulator's request waits for the next picture, up to 60 a second; others answer at once, so those
     /// are spaced to at most 30 a second, and 4 a second while a run uses the device). The
     /// tree is read every 5 s even when the picture did not change.
     fn start_live_loop(&mut self, cx: &mut Context<Self>) {
@@ -692,7 +733,10 @@ impl Studio {
                     let driver = s.device().filter(|_| s.can_read_screen()).map(|d| Arc::clone(&d.driver))?;
                     let running = s.run_cancel.is_some();
                     Some((
-                        s.rt.spawn(orbit_studio::session::frame(driver, Duration::from_secs(10))),
+                        s.rt.spawn(async move {
+                            let (frame, _) = orbit_studio::session::frame(driver, Duration::from_secs(10)).await?;
+                            Ok::<_, String>((hash_bytes(&frame.bytes), frame))
+                        }),
                         s.device().map(|d| d.info.id.clone()),
                         running,
                     ))
@@ -704,30 +748,33 @@ impl Studio {
                 };
                 let result = task.await;
                 let shown = this.update(cx, |s, cx| {
+                    let failed = Duration::from_millis(500);
                     let Some(id) = device.filter(|id| s.device().is_some_and(|d| d.info.id == *id)) else {
-                        return false;
+                        return failed;
                     };
                     match result {
-                        Ok(Ok((frame, _))) => {
+                        Ok(Ok((hash, frame))) => {
+                            let streamed = matches!(frame.format, orbit_driver::FrameFormat::Bgra { .. });
                             s.setup.screen_read(&id, None);
-                            s.take_frame(frame, cx);
-                            true
+                            s.take_frame(frame, hash, cx);
+                            match (streamed, running) {
+                                // It waits for the next change by itself, and does not disturb a run.
+                                (true, _) => Duration::ZERO,
+                                (_, true) => Duration::from_millis(250),
+                                // Each picture costs the device work: few while nothing moves.
+                                _ if s.touching() => Duration::ZERO,
+                                _ if s.frame_changed_at.elapsed() < Duration::from_secs(2) => Duration::from_millis(33),
+                                _ => Duration::from_millis(120),
+                            }
                         }
                         Ok(Err(e)) => {
                             s.setup.screen_read(&id, Some(&e));
-                            false
+                            failed
                         }
-                        Err(_) => false,
+                        Err(_) => failed,
                     }
                 });
-                let Ok(shown) = shown else { break };
-                let gap = if running {
-                    Duration::from_millis(250)
-                } else if shown {
-                    Duration::from_millis(33)
-                } else {
-                    Duration::from_millis(500)
-                };
+                let Ok(gap) = shown else { break };
                 if let Some(rest) = gap.checked_sub(started.elapsed()) {
                     cx.background_executor().timer(rest).await;
                 }
@@ -739,8 +786,14 @@ impl Studio {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 let alive = this.update(cx, |s, cx| {
                     let stale = s.snapshot_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
-                    if s.run_cancel.is_none() && stale {
+                    if s.run_cancel.is_none() && stale && !s.touching() {
                         s.refresh(cx);
+                    } else if s.frame_changed_at.elapsed() > Duration::from_millis(250) {
+                        s.read_changed_screen(cx);
+                    }
+                    if let Some(e) = s.finger.as_ref().and_then(|(_, f)| f.problem()) {
+                        s.status = format!("the touch did not reach the device: {e}");
+                        cx.notify();
                     }
                     s.next_input(cx);
                 });
@@ -820,11 +873,27 @@ impl Studio {
         }
         // Keys now go to the phone (see `on_screen_key`).
         self.screen_focus.focus(window, cx);
+        if let Some((x, y)) = self.screen_part(ev.position, false)
+            && self.can_touch_live()
+        {
+            self.finger_down = true;
+            self.touch([(FingerPhase::Down, x, y)]);
+            return;
+        }
         self.press = self.device_point(ev.position).map(|p| (p, Instant::now()));
     }
 
     fn on_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let t = Instant::now();
+        if self.finger_down {
+            if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                let at = self.screen_part(ev.position, true);
+                self.touch(at.map(|(x, y)| (FingerPhase::Move, x, y)));
+            } else {
+                self.lift_finger(ev.position);
+            }
+            return;
+        }
         let hover = match (self.device_point(ev.position), self.hierarchy()) {
             // Using the device: no outlines in the way.
             _ if self.mode == Mode::Interact => None,
@@ -840,6 +909,7 @@ impl Studio {
 
     fn on_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let t = Instant::now();
+        self.lift_finger(ev.position);
         let Some((start, at)) = self.press.take() else { return };
         let end = self.device_point(ev.position).unwrap_or(start);
         let held = at.elapsed();
@@ -873,7 +943,71 @@ impl Studio {
         }
     }
 
-    /// Scrolling over the phone scrolls the device: the deltas of one scroll are gathered
+    /// Where on the device's screen this is, in parts of it. `near`: outside, the closest edge.
+    fn screen_part(&self, pos: GPoint<Pixels>, near: bool) -> Option<(f32, f32)> {
+        let (origin, _, w, h) = self.fit()?;
+        let area = self.screen_area.get().origin;
+        let x = f32::from(pos.x - area.x - origin.x) / w;
+        let y = f32::from(pos.y - area.y - origin.y) / h;
+        let inside = (0. ..1.).contains(&x) && (0. ..1.).contains(&y);
+        (near || inside).then(|| (x.clamp(0., 1.), y.clamp(0., 1.)))
+    }
+
+    /// Using the device by hand, with nothing else going on there, and it takes live touches.
+    fn can_touch_live(&self) -> bool {
+        self.mode == Mode::Interact
+            && self.run_cancel.is_none()
+            && self.steps_running == 0
+            && self.waiting.is_empty()
+            && !self.live_busy
+            && self.live_queue.is_empty()
+            && self.device().is_some_and(|d| d.driver.has_finger())
+    }
+
+    /// A finger is on the device right now.
+    fn touching(&self) -> bool {
+        self.finger_down || self.scrolling
+    }
+
+    fn touch(&mut self, events: impl IntoIterator<Item = orbit_studio::finger::Event>) {
+        let Some((driver, id)) = self.device().map(|d| (Arc::clone(&d.driver), d.info.id.clone())) else { return };
+        if self.finger.as_ref().is_none_or(|(on, _)| *on != id) {
+            self.finger = Some((id, orbit_studio::finger::Finger::start(self.rt.handle(), driver)));
+        }
+        self.hurry.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some((_, f)) = &self.finger {
+            f.send(events);
+        }
+    }
+
+    fn lift_finger(&mut self, pos: GPoint<Pixels>) {
+        if std::mem::take(&mut self.finger_down) {
+            let at = self.screen_part(pos, true).unwrap_or((0.5, 0.5));
+            self.touch([(FingerPhase::Up, at.0, at.1)]);
+        }
+    }
+
+    /// Drag the page by (`dx`, `dy`), in parts of the screen; a moment without more ends it.
+    pub fn scroll_live(&mut self, over: (f32, f32), dx: f32, dy: f32, cx: &mut Context<Self>) {
+        let events = self.scroller.wheel(over, dx, dy);
+        self.touch(events);
+        self.scrolling = true;
+        self.wheel_gen += 1;
+        let generation = self.wheel_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(90)).await;
+            let _ = this.update(cx, |s, _| {
+                if s.wheel_gen == generation {
+                    s.scrolling = false;
+                    let up = s.scroller.end();
+                    s.touch(up);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Scrolling over the phone scrolls the device, live where it can. Otherwise the deltas of one scroll are gathered
     /// and sent as one swipe once the wheel or trackpad stops (and recorded in Record mode).
     fn on_wheel(&mut self, ev: &gpui::ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if self.options.selftest {
@@ -882,12 +1016,16 @@ impl Studio {
         let Some(at) = self.device_point(ev.position) else { return };
         let Some((_, scale, _, _)) = self.fit() else { return };
         let d = ev.delta.pixel_delta(px(24.));
+        cx.stop_propagation();
+        if self.scrolling || self.can_touch_live() {
+            let (Some(over), Some((_, _, w, h))) = (self.screen_part(ev.position, true), self.fit()) else { return };
+            return self.scroll_live(over, f32::from(d.x) / w, f32::from(d.y) / h, cx);
+        }
         let (dx, dy) = (f32::from(d.x) / scale, f32::from(d.y) / scale);
         let (start, sx, sy) = self.wheel.unwrap_or((at, 0., 0.));
         self.wheel = Some((start, sx + dx, sy + dy));
         self.wheel_gen += 1;
         let generation = self.wheel_gen;
-        cx.stop_propagation();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(160)).await;
             let _ = this.update(cx, |s, cx| {
@@ -973,7 +1111,7 @@ impl Studio {
                 let size = self.touch_size();
                 self.pointers.insert(id, (Pointer::new(kind, at, to, took, Instant::now()), size));
             }
-            Direct::Key(_) | Direct::HideKeyboard => {}
+            Direct::Key(_) | Direct::HideKeyboard | Direct::Rotate => {}
         }
         self.steps_running += 1;
         let task = self.rt.spawn(orbit_studio::direct::perform(driver, what, Duration::from_secs(20)));
@@ -1005,6 +1143,146 @@ impl Studio {
 
     fn hide_keyboard(&mut self, cx: &mut Context<Self>) {
         self.step_or_direct("hide_keyboard", Direct::HideKeyboard, cx);
+    }
+
+    /// Turn the device's screen. Flows have no step for it, so a recording says so.
+    pub fn rotate(&mut self, cx: &mut Context<Self>) {
+        self.status = if self.mode == Mode::Record {
+            "turning the screen (not recorded: a flow cannot turn it)".into()
+        } else {
+            "turning the screen; an app made for one direction keeps it".into()
+        };
+        self.take_input(Input::Direct(Direct::Rotate), cx);
+    }
+
+    /// Save a full-quality picture in the project and copy it. When recording, the flow gets a
+    /// `screenshot` step too.
+    pub fn take_screenshot(&mut self, extent: orbit_studio::shot::Extent, cx: &mut Context<Self>) {
+        let Some((driver, name)) = self.device().map(|d| (Arc::clone(&d.driver), d.info.name.clone())) else { return };
+        if self.shooting {
+            return;
+        }
+        use orbit_studio::shot::Extent;
+        self.shooting = true;
+        self.status = match extent {
+            Extent::Screen => "taking a screenshot".into(),
+            Extent::Page => "taking a picture of the whole page: the device scrolls down by itself".into(),
+        };
+        // What is done by hand meanwhile waits: it would end up in the picture.
+        self.steps_running += 1;
+        let root = self.root.clone();
+        let task = self.rt.spawn(async move {
+            orbit_studio::shot::take(driver, extent, &root, &name, Duration::from_secs(20)).await
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.shooting = false;
+                s.steps_running = s.steps_running.saturating_sub(1);
+                s.status = match r {
+                    Ok(Ok(shot)) => {
+                        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, shot.png);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&picture));
+                        let note = shot.note.map(|n| format!(" ({n})")).unwrap_or_default();
+                        let text = format!("screenshot copied and saved: {}{note}", shot.file.display());
+                        s.saved.push(shot.file);
+                        text
+                    }
+                    Ok(Err(e)) => e,
+                    Err(e) => format!("the screenshot stopped: {e}; try it again"),
+                };
+                if s.mode == Mode::Record {
+                    s.add_and_run("screenshot", cx);
+                }
+                s.next_input(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Start a video of the selected device, or stop and save the one being recorded. When
+    /// recording a flow, it gets `start_video` and `stop_video` steps too.
+    pub fn toggle_film(&mut self, cx: &mut Context<Self>) {
+        if self.film_busy {
+            return;
+        }
+        if let Some(f) = self.filming.take() {
+            self.film_busy = true;
+            self.status = "saving the video".into();
+            let root = self.root.clone();
+            let task = self.rt.spawn(async move { orbit_studio::clip::save(f.film, &root, &f.device).await });
+            self.note_film_step("stop_video", cx);
+            cx.spawn(async move |this, cx| {
+                let r = task.await;
+                let _ = this.update(cx, |s, cx| {
+                    s.film_busy = false;
+                    s.status = match r {
+                        Ok(Ok(files)) => s.video_saved(files),
+                        Ok(Err(e)) => e,
+                        Err(e) => format!("the video was not saved: {e}; record it again"),
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let Some((driver, device)) = self.device().map(|d| (Arc::clone(&d.driver), d.info.name.clone())) else {
+            return;
+        };
+        self.film_busy = true;
+        self.status = "starting the video".into();
+        let task = self.rt.spawn(async move { driver.film().await });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let started = this.update(cx, |s, cx| {
+                s.film_busy = false;
+                cx.notify();
+                match r {
+                    Ok(Ok(film)) => {
+                        s.filming = Some(Filming { film, device, since: Instant::now() });
+                        s.status = "recording a video: press the button again to save it".into();
+                        s.note_film_step("start_video", cx);
+                        true
+                    }
+                    Ok(Err(e)) => {
+                        s.status = format!("no video: {e}");
+                        false
+                    }
+                    Err(e) => {
+                        s.status = format!("the video did not start: {e}; try again");
+                        false
+                    }
+                }
+            });
+            // The time under the button.
+            let mut go_on = started.unwrap_or(false);
+            while go_on {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                go_on = this
+                    .update(cx, |s, cx| {
+                        cx.notify();
+                        s.filming.is_some()
+                    })
+                    .unwrap_or(false);
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Not run now: the button has done it.
+    fn note_film_step(&mut self, step: &str, cx: &mut Context<Self>) {
+        if self.mode == Mode::Record
+            && self.doc.step_count().unwrap_or(0) > 0
+            && self.insert_step(step, cx).is_some()
+            && !self.untitled
+        {
+            self.save(cx);
+        }
     }
 
     /// Box the element an action hit, and draw again when the box is due to go.
@@ -1797,6 +2075,7 @@ impl Studio {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let secrets = self.secrets.clone();
         let files = paths.clone();
+        let (root, film) = (self.root.clone(), self.film_runs);
         let task = self.rt.spawn(async move {
             let set = orbit_flow::load(&files);
             if set.has_errors() {
@@ -1807,10 +2086,21 @@ impl Studio {
             let mut cfg = SchedulerConfig { strategy, ..SchedulerConfig::default() };
             cfg.run.env = secrets;
             cfg.run.start_at = start_at;
+            cfg.run.artifacts_dir = root.join("orbit-artifacts");
+            if film {
+                cfg.run.video = orbit_runner::Video::All;
+            }
             let summary = run_all(slots, items, Arc::new(set), cfg, orbit_runner::EventSink::new(tx), cancel).await;
             let results: Vec<(PathBuf, FlowStatus)> =
                 summary.outcomes.iter().map(|o| (o.result.path.clone(), o.result.status)).collect();
-            Ok((summary.exit_code(), results))
+            // The next run writes to the same folder: give each video its own place.
+            let mut videos = Vec::new();
+            for r in summary.outcomes.iter().flat_map(|o| o.attempts.iter().chain(std::iter::once(&o.result))) {
+                let device = summary.devices.iter().find(|d| d.id == r.device).map_or(r.device.as_str(), |d| &d.name);
+                let files: Vec<PathBuf> = r.artifacts.iter().filter(|f| f.exists()).cloned().collect();
+                videos.push(orbit_studio::clip::keep(&files, &root, &format!("{}-{device}", r.flow)));
+            }
+            Ok((summary.exit_code(), results, videos))
         });
         let selected = self.device().map(|d| d.info.id.clone()).filter(|_| follow);
         let started = Instant::now();
@@ -1836,7 +2126,7 @@ impl Studio {
                 s.run_cancel = None;
                 s.times.stop();
                 match result {
-                    Ok(Ok((code, results))) => {
+                    Ok(Ok((code, results, videos))) => {
                         let worst = s.run.jobs.iter().filter_map(|j| j.status).max();
                         s.run_result = worst;
                         for p in &paths {
@@ -1856,6 +2146,14 @@ impl Studio {
                         }
                         s.status =
                             if code == 0 { "run passed".into() } else { format!("run failed (exit code {code})") };
+                        for v in videos {
+                            let line = match v {
+                                Ok(files) if files.is_empty() => continue,
+                                Ok(files) => s.video_saved(files),
+                                Err(e) => e,
+                            };
+                            s.status = format!("{} · {line}", s.status);
+                        }
                         // Ready to be fixed and run from here.
                         let failed = s
                             .step_status
@@ -1947,9 +2245,32 @@ impl Studio {
         self.push_log(text, color);
     }
 
+    fn video_saved(&mut self, files: Vec<PathBuf>) -> String {
+        let text = format!("video saved: {}", names(&files));
+        self.saved.extend(files);
+        text
+    }
+
+    /// How often the newest saved file is in the Output panel, as a link (self-test).
+    pub fn links_to_last_saved(&self) -> usize {
+        let Some(last) = self.saved.last() else { return 0 };
+        self.log.iter().filter(|l| l.files.iter().any(|(_, f)| f == last)).count()
+    }
+
+    /// Open a saved picture or video in the app the computer uses for it.
+    pub fn open_saved(&mut self, file: &Path, cx: &mut Context<Self>) {
+        if file.exists() {
+            cx.open_with_system(file);
+        } else {
+            self.status = format!("cannot open {}: it was moved or deleted; look in the Trash", file.display());
+        }
+        cx.notify();
+    }
+
     fn push_log(&mut self, text: String, color: crate::theme::Role) {
         const KEEP: usize = 2000;
-        self.log.push(LogLine { at: self.opened_at.elapsed(), text, color });
+        let files = orbit_studio::files::named_in(&text, &self.saved);
+        self.log.push(LogLine { at: self.opened_at.elapsed(), text, color, files });
         if self.log.len() > KEEP {
             self.log.drain(..self.log.len() - KEEP);
         }
@@ -1974,26 +2295,86 @@ impl Studio {
     }
 
     /// Keys that work wherever the focus is.
-    fn on_window_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_window_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (k, m) = (ev.keystroke.key.as_str(), ev.keystroke.modifiers);
         if !(m.platform || m.control) {
             return;
         }
-        match k {
-            "b" if m.alt => self.toggle_panel(Split::Props, cx),
-            "b" => self.toggle_panel(Split::Left, cx),
-            "j" => self.toggle_panel(Split::Bottom, cx),
-            "s" => self.save(cx),
-            "," => self.go(Page::Settings, cx),
-            "r" if m.shift => {
-                if let Some(i) = self.selected_step {
-                    self.run_from(i, cx);
+        if let Some(s) = orbit_studio::shortcuts::find(k, m.shift, m.alt) {
+            self.command(s, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Do what a shortcut stands for.
+    pub fn command(&mut self, s: orbit_studio::shortcuts::Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+        use orbit_studio::shortcuts::{Command, Group};
+        use orbit_studio::shot::Extent;
+        let for_device = s.group == Group::Device && s.command != Command::FindDevices;
+        if for_device && self.device().is_none() {
+            self.status = format!("no device selected for \"{}\": connect one and choose it at the top", s.what);
+            cx.notify();
+            return;
+        }
+        match s.command {
+            Command::Overview => self.go(Page::Overview, cx),
+            Command::Tests => self.go(Page::Explorer, cx),
+            Command::Devices => self.go(Page::Devices, cx),
+            Command::Settings => self.go(Page::Settings, cx),
+            Command::Search => {
+                self.page = Page::Explorer;
+                self.sizes.left_open = true;
+                self.search_focus.focus(window, cx);
+            }
+            Command::Sidebar => self.toggle_panel(Split::Left, cx),
+            Command::BottomPanel => self.toggle_panel(Split::Bottom, cx),
+            Command::Properties => self.toggle_panel(Split::Props, cx),
+            Command::SideBySide => {
+                self.page = Page::Explorer;
+                self.show_side_by_side(!self.side.open, cx);
+            }
+            Command::OwnWindow if self.own_window.is_some() => self.close_own_window(cx),
+            Command::OwnWindow => self.open_own_window(cx),
+            Command::NewFlow => {
+                self.page = Page::Explorer;
+                self.new_untitled(cx);
+            }
+            Command::OpenFlow => self.open(cx),
+            Command::Save => self.save(cx),
+            Command::RunTest => self.run_flow(false, cx),
+            Command::RunAll => self.run_flow(true, cx),
+            Command::RunStep | Command::RunFromStep => match self.selected_step {
+                None => self.status = "no step selected: click one in the flow first".into(),
+                Some(_) if self.run_cancel.is_some() => self.status = "a run is going on: stop it first".into(),
+                Some(i) if s.command == Command::RunStep => self.run_step(i, cx),
+                Some(i) => self.run_from(i, cx),
+            },
+            Command::Stop => self.stop(),
+            Command::Interact => self.set_mode(Mode::Interact, cx),
+            Command::Inspect => self.set_mode(Mode::Inspect, cx),
+            Command::Record => self.set_mode(Mode::Record, cx),
+            Command::Back => self.add_key(Key::Back, cx),
+            Command::Home => self.add_key(Key::Home, cx),
+            Command::Enter => self.add_key(Key::Enter, cx),
+            Command::TypeText => {
+                self.page = Page::Explorer;
+                self.type_open = !self.type_open;
+                if self.type_open {
+                    self.text_focus.focus(window, cx);
                 }
             }
-            "r" => self.run_flow(false, cx),
-            _ => return,
+            Command::HideKeyboard => self.hide_keyboard(cx),
+            Command::ReadScreen => {
+                self.snapshot_at = None;
+                self.refresh(cx);
+            }
+            Command::Rotate => self.rotate(cx),
+            Command::Screenshot => self.take_screenshot(Extent::Screen, cx),
+            Command::PageScreenshot => self.take_screenshot(Extent::Page, cx),
+            Command::Video => self.toggle_film(cx),
+            Command::FindDevices => self.rescan(cx),
         }
-        cx.stop_propagation();
+        cx.notify();
     }
 
     pub fn set_mode(&mut self, m: Mode, cx: &mut Context<Self>) {
@@ -2101,6 +2482,18 @@ impl Studio {
 /// A field whose text should not be saved: Android marks password fields; Flutter and iOS
 /// apps often only name them.
 /// Names of the devices a run uses.
+/// A video the button records.
+struct Filming {
+    film: Box<dyn orbit_driver::Film>,
+    device: String,
+    since: Instant,
+}
+
+/// Where files are, for the status line.
+fn names(files: &[PathBuf]) -> String {
+    files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
 fn slots_names(devices: &[DeviceSlot], all: bool, selected: Option<usize>) -> Vec<String> {
     let name = |d: &DeviceSlot| if d.info.name.is_empty() { d.info.id.to_string() } else { d.info.name.clone() };
     if all {
@@ -2119,10 +2512,31 @@ fn looks_secret(e: &orbit_core::Element) -> bool {
 }
 
 fn hash_bytes(b: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    b.hash(&mut h);
-    h.finish()
+    // Plain pictures are megabytes, 60 times a second: eight bytes at a time.
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = b.len() as u64;
+    let (words, rest) = b.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(K).rotate_left(29);
+    }
+    for x in rest {
+        h = (h ^ u64::from(*x)).wrapping_mul(K).rotate_left(29);
+    }
+    h
+}
+
+/// Decode a picture, if there is anything to decode.
+pub(super) fn picture_of(frame: orbit_driver::Frame, svg: gpui::SvgRenderer) -> Option<Arc<gpui::RenderImage>> {
+    let format = match frame.format {
+        orbit_driver::FrameFormat::Png => ImageFormat::Png,
+        orbit_driver::FrameFormat::Jpeg => ImageFormat::Jpeg,
+        orbit_driver::FrameFormat::Bgra { width, height } => {
+            // GPUI keeps its pictures in this order of colours, whatever the type says.
+            let pixels = image::RgbaImage::from_raw(width, height, frame.bytes)?;
+            return Some(Arc::new(gpui::RenderImage::new([image::Frame::new(pixels)])));
+        }
+    };
+    Image::from_bytes(format, frame.bytes).to_image_data(svg).ok()
 }
 
 impl Render for Studio {
@@ -2226,7 +2640,7 @@ impl Render for Studio {
                             .child(main),
                     ),
             )
-            .child(self.status_line())
+            .child(self.status_line(cx))
             .children(menus)
             .children(crate::window::edges(window));
         let took = t.elapsed();

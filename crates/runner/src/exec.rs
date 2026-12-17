@@ -10,7 +10,7 @@ use orbit_core::{
     Bounds, FlowStatus, Hierarchy, PercentPoint, Platform, Point, RunEvent, Size, StepStatus, TouchKind,
     format_duration,
 };
-use orbit_driver::{AlertKind, Driver, DriverError, Key, LaunchOptions};
+use orbit_driver::{AlertKind, Driver, DriverError, Film, Key, LaunchOptions};
 use orbit_flow::ast::{
     AppId, AssertCheck, Condition, Defaults, Direction, ForEachItems, SelectorSpec, Step, StepKind, TextSpec,
 };
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::wait::SettleTracker;
-use crate::{EventSink, FlowResult, Job, Metrics, RunConfig, StepRecord};
+use crate::{EventSink, FlowResult, Job, Metrics, RunConfig, StepRecord, Video};
 
 /// How one step (or block of steps) ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,7 +81,21 @@ pub(crate) struct Exec {
     screen: Option<Size>,
     apps: Vec<AppId>,
     shots: u32,
+    film: Option<Filming>,
 }
+
+/// A video being recorded.
+struct Filming {
+    film: Box<dyn Film>,
+    name: String,
+    /// The whole flow, not a part it asked for.
+    whole: bool,
+    /// Only worth keeping if the flow fails.
+    if_failed: bool,
+}
+
+/// Copying a long video from a device takes time, but not forever.
+const SAVE_VIDEO: Duration = Duration::from_secs(300);
 
 impl Exec {
     pub(crate) fn new(
@@ -126,6 +140,7 @@ impl Exec {
             screen: None,
             apps,
             shots: 0,
+            film: None,
         }
     }
 
@@ -164,6 +179,15 @@ impl Exec {
             }
         }
 
+        if self.cfg.video != Video::Off {
+            let if_failed = self.cfg.video == Video::Failed;
+            // A test is worth more than its video: go on without.
+            match self.start_film("video".into(), true, if_failed).await {
+                Ok(()) | Err(Outcome::Cancelled) => {}
+                Err(e) => self.log(format!("no video of this flow: {}", e.message().unwrap_or_default())),
+            }
+        }
+
         let start = self.cfg.start_at;
         let mut outcome = if start == 0 { self.exec_steps(&flow.setup, "setup", 0).await } else { Outcome::Pass };
         for (i, step) in flow.steps.iter().enumerate() {
@@ -193,7 +217,55 @@ impl Exec {
                 };
             }
         }
+        if self.film.as_ref().is_some_and(|f| f.if_failed) && outcome == Outcome::Pass {
+            self.film = None;
+        }
+        if let Err(e) = self.save_film().await {
+            self.log(e);
+        }
         self.finish(outcome)
+    }
+
+    async fn start_film(&mut self, name: String, whole: bool, if_failed: bool) -> R<()> {
+        let d = Arc::clone(&self.driver);
+        let film = self.guard(d.film()).await?;
+        self.film = Some(Filming { film, name, whole, if_failed });
+        Ok(())
+    }
+
+    /// Stop filming, if it does, and keep the video.
+    async fn save_film(&mut self) -> std::result::Result<(), String> {
+        let Some(Filming { film, name, .. }) = self.film.take() else { return Ok(()) };
+        self.shots += 1;
+        let dir = self.artifacts_dir();
+        let cannot = |e: String| format!("the video could not be saved: {e}");
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| cannot(format!("{}: {e}", dir.display())))?;
+        // A retry writes to the same folder.
+        let again = if self.job.attempt > 1 { format!("-attempt{}", self.job.attempt) } else { String::new() };
+        let file = dir.join(format!("{:02}-{}{again}.mp4", self.shots, sanitize(&name)));
+        let files = match tokio::time::timeout(SAVE_VIDEO, film.save(&file)).await {
+            Ok(r) => r.map_err(|e| cannot(e.to_string()))?,
+            Err(_) => return Err(cannot("the device took too long; film a shorter part".into())),
+        };
+        for path in files {
+            self.add_artifact("video", path);
+        }
+        Ok(())
+    }
+
+    fn artifacts_dir(&self) -> PathBuf {
+        let job = format!("{}-{}", self.job.id, sanitize(&self.job.flow.name));
+        self.cfg.artifacts_dir.join(self.device().file_safe()).join(job)
+    }
+
+    fn add_artifact(&mut self, kind: &str, path: PathBuf) {
+        self.events.send(RunEvent::Artifact {
+            job: self.job.id,
+            device: self.device(),
+            kind: kind.into(),
+            path: path.display().to_string(),
+        });
+        self.artifacts.push(path);
     }
 
     fn finish(self, outcome: Outcome) -> FlowResult {
@@ -577,21 +649,11 @@ impl Exec {
         // A screenshot of a failure must not turn into a second failure: bounded and best effort.
         let png = tokio::time::timeout(Duration::from_secs(15), d.screenshot()).await.ok()?.ok()?;
         self.shots += 1;
-        let dir = self.cfg.artifacts_dir.join(self.device().file_safe()).join(format!(
-            "{}-{}",
-            self.job.id,
-            sanitize(&self.job.flow.name)
-        ));
+        let dir = self.artifacts_dir();
         tokio::fs::create_dir_all(&dir).await.ok()?;
         let path = dir.join(format!("{:02}-{}.png", self.shots, sanitize(name)));
         tokio::fs::write(&path, png).await.ok()?;
-        self.artifacts.push(path.clone());
-        self.events.send(RunEvent::Artifact {
-            job: self.job.id,
-            device: self.device(),
-            kind: "screenshot".into(),
-            path: path.display().to_string(),
-        });
+        self.add_artifact("screenshot", path.clone());
         Some(path)
     }
 
@@ -964,6 +1026,29 @@ impl Exec {
                 };
                 if self.save_screenshot(&name).await.is_none() {
                     return Ok(Outcome::Error("could not take or save the screenshot".into()));
+                }
+            }
+            StepKind::StartVideo(name) => {
+                if let Some(f) = self.film.as_mut().filter(|f| f.whole) {
+                    // Asked for by the flow: keep it, however the flow ends.
+                    f.if_failed = false;
+                    self.log("the whole flow is being filmed already".into());
+                    return Ok(Outcome::Pass);
+                }
+                let name = match name {
+                    Some(t) => self.render(t)?,
+                    None => format!("step-{}", path.replace('.', "_")),
+                };
+                // Without a `stop_video` in between, the next part starts here.
+                self.save_film().await.map_err(Outcome::Error)?;
+                self.start_film(name, false, false).await?;
+            }
+            StepKind::StopVideo => {
+                if self.film.is_none() {
+                    return Ok(Outcome::Fail("nothing is being filmed: add `start_video` before this step".into()));
+                }
+                if self.film.as_ref().is_some_and(|f| !f.whole) {
+                    self.save_film().await.map_err(Outcome::Error)?;
                 }
             }
             StepKind::Fail(t) => return Ok(Outcome::Fail(self.render(t)?)),

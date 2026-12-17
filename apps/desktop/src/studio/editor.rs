@@ -707,20 +707,8 @@ impl Studio {
         let typed = !cmd && (key == "backspace" || key_char.is_some()) && !matches!(key, "enter" | "tab" | "escape");
         let mv = |s: &mut Self, mv: Move| s.buf.move_cursor(mv, shift);
         match key {
-            "s" if cmd => {
-                self.save(cx);
-                return true;
-            }
-            "r" if cmd && shift => {
-                if let Some(i) = self.selected_step {
-                    self.run_from(i, cx);
-                }
-                return true;
-            }
-            "r" if cmd => {
-                self.run_flow(false, cx);
-                return true;
-            }
+            // The window's: ⇧⌘S is not ⌘S.
+            _ if cmd && orbit_studio::shortcuts::find(key, shift, alt).is_some() => return false,
             "z" if cmd && shift => edited = self.buf.redo(),
             "z" | "y" if cmd => edited = if key == "y" { self.buf.redo() } else { self.buf.undo() },
             "a" if cmd => self.buf.select_all(),

@@ -21,6 +21,8 @@
  *   DUMP                      -> uiautomator-compatible XML of the active window
  *   TAP x y
  *   SWIPE x1 y1 x2 y2 ms      (also long press: same start and end point)
+ *   FINGER DOWN|MOVE|UP x y   one live touch event, not waited for; x and y are parts of the
+ *                             screen, from 0 to 1
  *   TYPE <base64 UTF-8>       key events when the keyboard map can produce every character,
  *                             otherwise appended to the focused field's text (any language)
  *   KEY <keycode> [<keycode>...]  pressed in order (one round trip for many deletes)
@@ -181,6 +183,13 @@ public final class Agent {
         } catch (Throwable ignored) {
             // stdin broke: the host is gone.
         }
+        try {
+            if (fingerDown != 0) {
+                finger("UP", fingerX, fingerY);
+            }
+        } catch (Throwable ignored) {
+            // Nothing more to do.
+        }
         System.exit(0);
     }
 
@@ -206,6 +215,9 @@ public final class Agent {
                 case "SWIPE":
                     swipe(Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]),
                             Integer.parseInt(p[4]), Long.parseLong(p[5]));
+                    break;
+                case "FINGER":
+                    finger(p[1], Float.parseFloat(p[2]), Float.parseFloat(p[3]));
                     break;
                 case "TYPE":
                     type(new String(Base64.getDecoder().decode(p.length > 1 ? p[1] : ""), StandardCharsets.UTF_8));
@@ -246,6 +258,8 @@ public final class Agent {
         if (shot == null) {
             throw new IllegalStateException("the screen could not be captured (secure window or screen off)");
         }
+        screenWidth = shot.getWidth();
+        screenHeight = shot.getHeight();
         Bitmap out = shot;
         if (maxWidth > 0 && shot.getWidth() > maxWidth) {
             int h = Math.max(1, Math.round(shot.getHeight() * (maxWidth / (float) shot.getWidth())));
@@ -481,6 +495,38 @@ public final class Agent {
         }
         sleepUntil(down + dur);
         touch(MotionEvent.ACTION_UP, x2, y2, down, down + dur, true);
+    }
+
+    /** When the live finger went down; 0 while it is up. */
+    private long fingerDown;
+    private float fingerX;
+    private float fingerY;
+    /** The size of the last picture: the screen the way it is turned now. */
+    private int screenWidth;
+    private int screenHeight;
+
+    void finger(String phase, float x, float y) {
+        if (screenWidth == 0) {
+            frame(1, 1);
+        }
+        long now = SystemClock.uptimeMillis();
+        int action = MotionEvent.ACTION_MOVE;
+        if (phase.equals("DOWN")) {
+            action = MotionEvent.ACTION_DOWN;
+            fingerDown = now;
+        } else if (phase.equals("UP")) {
+            action = MotionEvent.ACTION_UP;
+        }
+        if (fingerDown == 0) {
+            return;
+        }
+        long down = fingerDown;
+        fingerX = x;
+        fingerY = y;
+        if (action == MotionEvent.ACTION_UP) {
+            fingerDown = 0;
+        }
+        touch(action, Math.min(x, 0.9999f) * screenWidth, Math.min(y, 0.9999f) * screenHeight, down, now, false);
     }
 
     static void sleepUntil(long uptime) {

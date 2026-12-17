@@ -246,6 +246,9 @@ pub enum StepKind {
     Set(Vec<(String, Template)>),
     Script(String),
     Screenshot(Option<Template>),
+    /// Film from here on, until `stop_video` or the end of the flow.
+    StartVideo(Option<Template>),
+    StopVideo,
     Fail(Template),
     Log(Template),
 }
@@ -293,6 +296,8 @@ impl StepKind {
             StepKind::Set(_) => "set",
             StepKind::Script(_) => "script",
             StepKind::Screenshot(_) => "screenshot",
+            StepKind::StartVideo(_) => "start_video",
+            StepKind::StopVideo => "stop_video",
             StepKind::Fail(_) => "fail",
             StepKind::Log(_) => "log",
         }

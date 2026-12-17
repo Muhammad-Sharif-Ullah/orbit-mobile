@@ -108,3 +108,14 @@ simulators `launch: { permissions: grant }` avoids most prompts. See
 Sources: [Appium XCUITest real-device configuration](https://appium.github.io/appium-xcuitest-driver/9.3/preparation/real-device-config),
 [Appium: run a preinstalled WebDriverAgent](https://appium.github.io/appium-xcuitest-driver/11.4/guides/run-preinstalled-wda/),
 [Apple: interacting with devices using the command line](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line).
+
+## Video
+
+`orbit run --video`, `start_video` and the app's video button work on both kinds of device:
+
+- **Simulator:** `simctl io recordVideo`. It stores a picture only when the screen changes, and a
+  turned screen is filmed upright.
+- **Real iPhone or iPad:** there is no recorder Orbit can start, so the helper joins its own
+  screenshots into an MP4: about four pictures a second, at most 1280 pixels high. Steps can take
+  slightly longer meanwhile. A video started with the app's button ends when a test run on that
+  device ends, because the helper ends with it; what was filmed until then is kept.

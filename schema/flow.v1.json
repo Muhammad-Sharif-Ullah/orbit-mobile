@@ -303,7 +303,9 @@
             "back",
             "home",
             "hide_keyboard",
-            "screenshot"
+            "screenshot",
+            "start_video",
+            "stop_video"
           ]
         },
         {
@@ -871,6 +873,16 @@
                 "null"
               ]
             },
+            "start_video": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Film from here until stop_video or the end of the flow; the text names the file"
+            },
+            "stop_video": {
+              "type": "null"
+            },
             "fail": {
               "type": [
                 "string",
@@ -1024,6 +1036,16 @@
             {
               "required": [
                 "screenshot"
+              ]
+            },
+            {
+              "required": [
+                "start_video"
+              ]
+            },
+            {
+              "required": [
+                "stop_video"
               ]
             },
             {
