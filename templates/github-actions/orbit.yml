@@ -1,6 +1,6 @@
 # Copy to .github/workflows/orbit.yml in your app's repository.
 # Runs your Orbit flows on an Android emulator, split across 2 machines, and publishes the
-# reports. Edit the three places marked EDIT.
+# reports. Edit the places marked EDIT.
 name: orbit
 
 on:
@@ -25,9 +25,15 @@ jobs:
       # EDIT: build your app here and leave the APK at app.apk, e.g.
       #   - run: ./gradlew assembleDebug && cp app/build/outputs/apk/debug/app-debug.apk app.apk
 
-      # Install Orbit. Until release binaries exist, build it from source:
       - name: Install orbit
-        run: cargo install --locked --git https://github.com/OWNER/orbit orbit-cli   # EDIT: the Orbit repository URL
+        run: |
+          version=0.1.1
+          file=orbit-cli-$version-linux-x64.tar.gz
+          base=https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases/download/v$version
+          curl -fsSLO "$base/$file"
+          curl -fsSL "$base/SHA256SUMS" | grep " $file$" | sha256sum -c -
+          tar xzf "$file"
+          echo "$PWD/${file%.tar.gz}" >> "$GITHUB_PATH"
 
       - name: Enable KVM
         run: |

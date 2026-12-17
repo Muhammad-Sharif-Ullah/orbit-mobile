@@ -74,7 +74,8 @@ var
 begin
   if Step = usUninstall then begin
     Path := PathWithoutOrbit;
-    if RegQueryStringValue(HKCU, Env, 'Path', Old) and (Old <> Path) then
+    if RegQueryStringValue(HKCU, Env, 'Path', Old)
+      and (Pos(';' + Uppercase(ExpandConstant('{app}')) + ';', ';' + Uppercase(Old) + ';') > 0) then
       RegWriteExpandStringValue(HKCU, Env, 'Path', Path);
   end;
 end;

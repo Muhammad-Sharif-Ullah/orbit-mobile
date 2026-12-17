@@ -109,7 +109,7 @@ jobs:
           $p = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
           Start-Sleep 3
           if (Test-Path "$dir\orbit.exe") { throw 'Orbit is still there after removing it' }
-          if ((Path) -ne $before) { throw "PATH changed: $before -> $(Path)" }
+          if ((Path).Trim(';') -ne $before.Trim(';')) { throw "PATH changed: $before -> $(Path)" }
       - name: The Windows program shows the icon
         if: runner.os == 'Windows'
         shell: pwsh
