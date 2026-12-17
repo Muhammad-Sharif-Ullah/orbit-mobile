@@ -59,32 +59,40 @@ flowchart LR
 
 ## Install
 
-Orbit is built from source for now. Install [Rust](https://rustup.rs) first, then what your system needs:
+Download Orbit for your system from the **[latest release](https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases/latest)** and unpack it. Each download holds the desktop
+app, the `orbit` command and the demo shop.
 
-<details open><summary><b>macOS</b></summary>
+| System | File | Then |
+| --- | --- | --- |
+| macOS (Apple chip) | `orbit-…-macos-arm64.zip` | Move **Orbit** to Applications and open it ¹ |
+| macOS (Intel) | `orbit-…-macos-intel.zip` | Move **Orbit** to Applications and open it ¹ |
+| Windows | `orbit-…-windows-x64.zip` | Open **orbit-desktop.exe** ² |
+| Linux | `orbit-…-linux-x64.tar.gz` (or `arm64`) | Run `./install.sh`, then open **Orbit** from your apps |
 
-Install Xcode from the App Store and open it once. Newer versions keep the graphics compiler apart; get it with:
+Orbit is not signed with a paid developer certificate yet, so the first start asks for your permission:<br>
+¹ macOS: try to open it, then choose **System Settings › Privacy & Security › Open Anyway**.<br>
+² Windows: if a blue notice appears, choose **More info › Run anyway**.<br>
+`SHA256SUMS` on the release page lets you check your download.
 
-```sh
-xcodebuild -downloadComponent MetalToolchain
-```
+For Android, also install [Android platform tools](https://developer.android.com/tools/releases/platform-tools) (`adb`).
+For iOS you need a Mac with Xcode. `orbit doctor` checks all of it and says how to fix what is missing.
 
-To build without it, add `--features gpui_platform/runtime_shaders` to the desktop app's install command below.
-</details>
+<details><summary><b>Build it from source instead</b></summary>
 
-<details><summary><b>Windows</b></summary>
+Install [Rust](https://rustup.rs) first, then what your system needs:
 
-Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**.
-</details>
+**macOS:** Xcode from the App Store, opened once. Newer versions keep the graphics compiler apart; get it with
+`xcodebuild -downloadComponent MetalToolchain`, or add `--features gpui_platform/runtime_shaders` to the last command.
 
-<details><summary><b>Linux (Ubuntu, Debian)</b></summary>
+**Windows:** [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**.
+
+**Linux (Ubuntu, Debian):**
 
 ```sh
 sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
   libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
   libvulkan-dev mesa-vulkan-drivers
 ```
-</details>
 
 Then, on any system:
 
@@ -94,25 +102,25 @@ cd orbit-mobile
 cargo install --locked --path crates/cli       # the `orbit` command
 cargo install --locked --path apps/desktop     # the desktop app, `orbit-desktop`
 ```
-
-For Android, also install [Android platform tools](https://developer.android.com/tools/releases/platform-tools) (`adb`).
-For iOS you need a Mac with Xcode. `orbit doctor` checks all of it and says how to fix what is missing.
+</details>
 
 ## Try it without a phone
 
-In the `orbit-mobile` folder, open the demo shop from the film above:
+In a terminal, go to the unpacked folder and open the demo shop from the film above:
 
 ```sh
-orbit-desktop examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml
+./Orbit.app/Contents/MacOS/orbit-desktop examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml   # macOS
+.\orbit-desktop.exe examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml                        # Windows
+./orbit-desktop examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml                            # Linux
 ```
 
 Press **Run Test** (<kbd>⌘R</kbd>, or <kbd>Ctrl R</kbd> on Windows and Linux). To record your own, choose
 **New Flow**, press the red **Record** button and click on the phone.
 
-The same test in the terminal:
+The same test without a window (on Windows write `.\orbit`):
 
 ```sh
-orbit run examples/shop --mock examples/mock/shop-app/app.yaml
+./orbit run examples/shop --mock examples/mock/shop-app/app.yaml
 ```
 
 ## Test your own app
