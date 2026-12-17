@@ -59,20 +59,25 @@ flowchart LR
 
 ## Install
 
-Download Orbit for your system from the **[latest release](https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases/latest)** and unpack it. Each download holds the desktop
-app, the `orbit` command and the demo shop.
+Get the file for your system from the **[latest release](https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases/latest)**:
 
-| System | File | Then |
+| System | Desktop app | Only the `orbit` command (servers, CI) |
 | --- | --- | --- |
-| macOS (Apple chip) | `orbit-…-macos-arm64.zip` | Move **Orbit** to Applications and open it ¹ |
-| macOS (Intel) | `orbit-…-macos-intel.zip` | Move **Orbit** to Applications and open it ¹ |
-| Windows | `orbit-…-windows-x64.zip` | Open **orbit-desktop.exe** ² |
-| Linux | `orbit-…-linux-x64.tar.gz` (or `arm64`) | Run `./install.sh`, then open **Orbit** from your apps |
+| macOS, Apple chip | `orbit-…-macos-arm64.dmg` | `orbit-cli-…-macos-arm64.tar.gz` |
+| macOS, Intel | `orbit-…-macos-intel.dmg` | `orbit-cli-…-macos-intel.tar.gz` |
+| Windows | `orbit-…-windows-x64-setup.exe` | `orbit-cli-…-windows-x64.zip` |
+| Linux | `orbit-…-linux-x64.tar.gz` (or `arm64`) | `orbit-cli-…-linux-x64.tar.gz` (or `arm64`) |
 
-Orbit is not signed with a paid developer certificate yet, so the first start asks for your permission:<br>
-¹ macOS: try to open it, then choose **System Settings › Privacy & Security › Open Anyway**.<br>
-² Windows: if a blue notice appears, choose **More info › Run anyway**.<br>
-`SHA256SUMS` on the release page lets you check your download.
+- **macOS:** open the file and drag **Orbit** to **Applications**. Open it once, choose **Done**, then go to
+  **System Settings › Privacy & Security** and choose **Open Anyway**.
+- **Windows:** open the installer and follow it. If a blue notice appears, choose **More info › Run anyway**.
+- **Linux:** unpack the file and run `./install.sh`. Orbit is then in your apps.
+
+<p align="center"><img src="docs/assets/install-windows.png" width="440" alt="The Windows installer"></p>
+
+Your system asks for permission because Orbit is not signed with a paid developer certificate yet.
+`SHA256SUMS` on the release page lets you check your download. The `.zip` files hold the desktop app, the `orbit`
+command and the demo shop without an installer.
 
 For Android, also install [Android platform tools](https://developer.android.com/tools/releases/platform-tools) (`adb`).
 For iOS you need a Mac with Xcode. `orbit doctor` checks all of it and says how to fix what is missing.
@@ -106,7 +111,7 @@ cargo install --locked --path apps/desktop     # the desktop app, `orbit-desktop
 
 ## Try it without a phone
 
-In a terminal, go to the unpacked folder and open the demo shop from the film above:
+Get the `.zip` (Linux: `.tar.gz`) with the demo shop from the release, unpack it, and in a terminal go to its folder:
 
 ```sh
 ./Orbit.app/Contents/MacOS/orbit-desktop examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml   # macOS
@@ -140,7 +145,7 @@ orbit inspect                                     # what is on the screen, and h
 ## Run it in CI
 
 `orbit run` ends with `0` when all tests passed, `1` when a test failed, `2` for a mistake in the setup and `3`
-for a device problem. A ready GitHub Actions file is in
+for a device problem. A ready GitHub Actions file, which downloads Orbit by itself, is in
 [`templates/github-actions/orbit.yml`](templates/github-actions/orbit.yml); details are in [Running in CI](docs/CI.md).
 
 ## What works today
