@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Makes the download for one system from built programs.
 #   packaging/package.sh SYSTEM BIN_DIR VERSION     (SYSTEM: macos-arm64, linux-x64, windows-x64, ...)
-# Writes dist/orbit-VERSION-SYSTEM.zip (or .tar.gz for Linux).
+# Writes dist/orbit-VERSION-SYSTEM.zip (.tar.gz for Linux), and the installers for macOS
+# (.dmg) and Windows (-setup.exe).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 system=$1 bin=$2 version=${3#v}
@@ -20,14 +21,33 @@ case $system in
     cp apps/desktop/assets/orbit.icns "$app/Resources/"
     sed "s/VERSION/$version/" packaging/macos/Info.plist > "$app/Info.plist"
     codesign --force --sign - "$dir/Orbit.app"
-    (cd dist && rm -f "$name.zip" && ditto -c -k --keepParent "$name" "$name.zip") ;;
+    (cd dist && rm -f "$name.zip" && ditto -c -k --keepParent "$name" "$name.zip")
+    # The installer: a window in which to drag Orbit to Applications (pip install dmgbuild).
+    dmgbuild -s packaging/macos/dmg.py -D app="$dir/Orbit.app" Orbit "dist/$name.dmg" ;;
   windows-*)
     cp "$bin/orbit.exe" "$bin/orbit-desktop.exe" "$dir/"
-    (cd dist && rm -f "$name.zip" && 7z a -tzip "$name.zip" "$name" > /dev/null) ;;
+    (cd dist && rm -f "$name.zip" && 7z a -tzip "$name.zip" "$name" > /dev/null)
+    # The installer (Inno Setup 6).
+    iscc=$(command -v iscc || echo "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")
+    MSYS2_ARG_CONV_EXCL='*' "$iscc" /Q "/DVersion=$version" "/DSource=$(cygpath -wa "$dir")" \
+      "/DOut=$(cygpath -wa dist)" "/DName=$name-setup" "$(cygpath -wa packaging/windows/orbit.iss)" ;;
   linux-*)
     cp "$bin/orbit" "$bin/orbit-desktop" packaging/linux/* "$dir/"
     cp apps/desktop/assets/orbit.png "$dir/orbit-desktop.png"
     tar -C dist -czf "dist/$name.tar.gz" "$name" ;;
   *) echo "unknown system $system" >&2; exit 2 ;;
 esac
-ls -l dist/"$name".*
+
+# The `orbit` command alone, for servers and CI.
+cli="orbit-cli-$version-$system"
+rm -rf "dist/$cli"; mkdir "dist/$cli"
+cp LICENSE NOTICE "dist/$cli/"
+case $system in
+  windows-*)
+    cp "$bin/orbit.exe" "dist/$cli/"
+    (cd dist && rm -f "$cli.zip" && 7z a -tzip "$cli.zip" "$cli" > /dev/null) ;;
+  *)
+    cp "$bin/orbit" "dist/$cli/"
+    tar -C dist -czf "dist/$cli.tar.gz" "$cli" ;;
+esac
+ls -l dist

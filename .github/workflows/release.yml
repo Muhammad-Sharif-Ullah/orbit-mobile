@@ -52,16 +52,26 @@ jobs:
             libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev mesa-vulkan-drivers xvfb fonts-dejavu-core \
             desktop-file-utils
       - run: cargo build --release --locked -p orbit-cli -p orbit-desktop --target ${{ matrix.target }}
+      - name: Installer tools
+        run: |
+          case ${{ runner.os }} in
+            macOS) python3 -m venv "$RUNNER_TEMP/py"; "$RUNNER_TEMP/py/bin/pip" install dmgbuild==1.6.7; echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH" ;;
+            Windows) test -e "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" || choco install innosetup -y --no-progress ;;
+          esac
       - run: packaging/package.sh ${{ matrix.system }} target/${{ matrix.target }}/release "$VERSION"
       - name: Test the download
         if: matrix.test
         run: |
           dir="$PWD/dist/orbit-${VERSION#v}-${{ matrix.system }}"
           "$dir/orbit" --version
+          "dist/orbit-cli-${VERSION#v}-${{ matrix.system }}/orbit" validate examples/flows examples/shop
           (cd "$dir" && ./orbit run examples/shop --mock examples/mock/shop-app/app.yaml --artifacts-dir "$RUNNER_TEMP/a")
           case ${{ runner.os }} in
             macOS)
               codesign --verify --deep "$dir/Orbit.app"
+              hdiutil attach "$dir.dmg" -nobrowse -readonly -mountpoint "$RUNNER_TEMP/disk"
+              codesign --verify --deep "$RUNNER_TEMP/disk/Orbit.app"; test -L "$RUNNER_TEMP/disk/Applications"
+              hdiutil detach "$RUNNER_TEMP/disk"
               "$dir/Orbit.app/Contents/MacOS/orbit-desktop" --selftest ;;
             Windows) "$dir/orbit-desktop.exe" --selftest ;;
             Linux)
@@ -71,6 +81,35 @@ jobs:
               xvfb-run -a -s "-screen 0 1600x1000x24" "$HOME/.local/bin/orbit-desktop" --selftest
               "$dir/install.sh" --remove; test ! -e "$HOME/.local/bin/orbit" ;;
           esac
+      - name: The Windows installer installs, runs and removes Orbit
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist -Filter *-setup.exe)[0].FullName
+          $dir = "$env:LOCALAPPDATA\Programs\Orbit"
+          $link = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Orbit.lnk"
+          function Path { [Environment]::GetEnvironmentVariable('Path', 'User') }
+          $before = Path
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          if ($p.ExitCode) { throw "setup ended with $($p.ExitCode)" }
+          foreach ($f in "$dir\orbit.exe", "$dir\orbit-desktop.exe", $link) { if (-not (Test-Path $f)) { throw "missing $f" } }
+          if ((Path) -notlike "*$dir*") { throw 'the orbit command is not in PATH' }
+          & "$dir\orbit.exe" --version
+          $p = Start-Process "$dir\orbit-desktop.exe" -ArgumentList '--selftest' -PassThru -Wait
+          if ($p.ExitCode) { throw "the installed app failed its self-test" }
+          # A picture of the wizard.
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host $_ }
+          Start-Process $setup; Start-Sleep 6
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD/wizard.png")
+          Get-Process | Where-Object Name -like '*-setup*' | Stop-Process -Force
+          $p = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          Start-Sleep 3
+          if (Test-Path "$dir\orbit.exe") { throw 'Orbit is still there after removing it' }
+          if ((Path) -ne $before) { throw "PATH changed: $before -> $(Path)" }
       - name: The Windows program shows the icon
         if: runner.os == 'Windows'
         shell: pwsh
@@ -81,12 +120,18 @@ jobs:
           (Get-Item $exe).VersionInfo | Format-List ProductName, FileVersion
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'Windows'
-        with: { name: icon-windows, path: icon.png }
+        with:
+          name: pictures-windows
+          path: |
+            icon.png
+            wizard.png
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.system }}
           path: |
             dist/*.zip
+            dist/*.dmg
+            dist/*-setup.exe
             dist/*.tar.gz
           if-no-files-found: error
 

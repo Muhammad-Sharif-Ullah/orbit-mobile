@@ -3921,7 +3921,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbit-adb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "orbit-core",
  "thiserror 2.0.21",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-android"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "orbit-adb",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "regex-lite",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -3998,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-driver"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "orbit-core",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-flow"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "csv",
  "orbit-core",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-ios"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "orbit-core",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-mock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "orbit-core",
@@ -4045,7 +4045,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-report"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "orbit-core",
  "orbit-runner",
@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-runner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "orbit-core",
  "orbit-driver",
@@ -4069,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-scheduler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "orbit-core",
  "orbit-driver",
@@ -4082,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-studio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "orbit-adb",
  "orbit-android",
@@ -7084,7 +7084,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "y4m"
