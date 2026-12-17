@@ -8,6 +8,9 @@
 //! same code paths as mouse clicks, runs it, prints the saved YAML and the UI-thread timings as
 //! JSON, and exits 0 only if everything passed.
 
+// Opened from its icon on Windows, Orbit shows no console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod controls;
 mod icons;
 mod studio;
@@ -100,8 +103,23 @@ fn parse_args() -> Options {
     o
 }
 
+/// Opened from its icon, Orbit has no project folder: go to the last one, or to `~/Orbit`.
+fn choose_folder(options: &Options) {
+    if options.selftest || options.flow.is_some() || !options.sources.mocks.is_empty() {
+        return;
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let (Some(home), Ok(cwd), Ok(exe)) = (home, std::env::current_dir(), std::env::current_exe()) else { return };
+    let recent = orbit_studio::files::recent_projects();
+    let Some(dir) = orbit_studio::files::folder_when_opened(&cwd, &exe, &PathBuf::from(home), &recent) else { return };
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::env::set_current_dir(&dir)) {
+        eprintln!("cannot open {}: {e}; start orbit-desktop from your project's folder", dir.display());
+    }
+}
+
 fn main() {
     let options = parse_args();
+    choose_folder(&options);
     // Device work runs here, never on the UI thread.
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)

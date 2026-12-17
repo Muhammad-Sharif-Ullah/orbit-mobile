@@ -77,6 +77,8 @@ impl Studio {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             kind: if self.pinned { WindowKind::Floating } else { WindowKind::Normal },
+            app_id: Some(crate::window::APP_ID.into()),
+            icon: crate::window::app_icon(),
             ..Default::default()
         };
         let studio = cx.entity();

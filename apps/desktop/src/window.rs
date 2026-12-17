@@ -13,6 +13,21 @@ use crate::theme::{FAIL, HOVER, MUTED, alpha, c};
 
 pub const BAR_H: f32 = 48.;
 
+/// Linux desktops find the window's icon through `orbit-desktop.desktop`.
+pub const APP_ID: &str = "orbit-desktop";
+
+/// The window icon for X11; Wayland uses [`APP_ID`], macOS the app bundle, Windows the exe's.
+#[cfg(target_os = "linux")]
+pub fn app_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    let png = include_bytes!("../assets/orbit.png");
+    image::load_from_memory_with_format(png, image::ImageFormat::Png).ok().map(|i| std::sync::Arc::new(i.into_rgba8()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn app_icon<T>() -> Option<T> {
+    None
+}
+
 /// Whether the press that is held began in the title bar.
 #[derive(Default)]
 struct Grab(std::cell::Cell<bool>);
@@ -46,6 +61,8 @@ pub fn options(bounds: Bounds<Pixels>) -> WindowOptions {
         app_owns_titlebar_drag: true,
         window_decorations: Some(WindowDecorations::Client),
         window_min_size: Some(size(px(760.), px(480.))),
+        app_id: Some(APP_ID.into()),
+        icon: app_icon(),
         ..Default::default()
     }
 }

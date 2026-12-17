@@ -58,6 +58,10 @@ fn sdk_candidates() -> Vec<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         dirs.push(PathBuf::from(local).join("Android").join("Sdk").join("platform-tools")); // Windows
     }
+    if cfg!(target_os = "macos") {
+        // Homebrew: an app opened from its icon does not get the terminal's PATH.
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
     dirs.into_iter().map(|d| d.join(exe_name())).collect()
 }
 

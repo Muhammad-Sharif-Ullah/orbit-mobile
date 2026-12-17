@@ -3,3 +3,4 @@
 /.remember
 /orbit-artifacts
 *.orig
+/dist

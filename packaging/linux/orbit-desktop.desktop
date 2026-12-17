@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit
+Comment=Record and run tests for phone apps
+Exec=orbit-desktop
+Icon=orbit-desktop
+Terminal=false
+Categories=Development;
+StartupWMClass=orbit-desktop

@@ -281,9 +281,39 @@ fn is_app_model(p: &Path) -> bool {
     p.file_name().is_some_and(|n| n == "app.yaml")
 }
 
+/// Where to work when Orbit was opened from its icon: those start it in `/`, the home folder or
+/// next to the program, none of which is a project. `None` when `cwd` is a folder someone chose.
+pub fn folder_when_opened(cwd: &Path, exe: &Path, home: &Path, recent: &[PathBuf]) -> Option<PathBuf> {
+    let no_project = |p: &Path| {
+        p.parent().is_none() || p == home || exe.parent() == Some(p) || p.file_name().is_some_and(|n| n == "System32")
+    };
+    if !no_project(cwd) {
+        return None;
+    }
+    Some(recent.iter().find(|p| !no_project(p)).cloned().unwrap_or_else(|| home.join("Orbit")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_icon_opens_the_last_project_or_the_orbit_folder() {
+        let (home, exe) = (Path::new("/home/me"), Path::new("/apps/orbit/orbit-desktop"));
+        let open = |cwd: &str, recent: &[&str]| {
+            folder_when_opened(Path::new(cwd), exe, home, &recent.iter().map(PathBuf::from).collect::<Vec<_>>())
+        };
+        assert_eq!(open("/work/shop", &["/work/other"]), None, "started in a project from a terminal");
+        for cwd in ["/", "/home/me", "/apps/orbit", "/win/System32"] {
+            assert_eq!(open(cwd, &["/work/shop"]), Some("/work/shop".into()), "{cwd}");
+            assert_eq!(open(cwd, &[]), Some(home.join("Orbit")), "{cwd}");
+        }
+        assert_eq!(
+            open("/", &["/", "/home/me", "/work/shop"]),
+            Some("/work/shop".into()),
+            "not back to the same place"
+        );
+    }
 
     #[test]
     fn finds_flows_and_skips_noise() {
