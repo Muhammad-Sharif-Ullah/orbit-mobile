@@ -1,0 +1,13 @@
+# The prompt shows only while the permission is undecided; reset it first:
+#   xcrun simctl privacy <UDID> reset location com.apple.Maps
+# Simulators can also skip prompts with `launch: { permissions: grant }`.
+version: 1
+name: Answer a system permission prompt
+app: com.apple.Maps
+steps:
+  - launch
+  - assert: { visible: { text: { contains: "location" } }, timeout: 20s }
+  - tap: { text: { regex: "Allow (Once|While Using App)" } }
+  - assert: { not_visible: { text: { regex: "Allow (Once|While Using App)" } } }
+teardown:
+  - stop

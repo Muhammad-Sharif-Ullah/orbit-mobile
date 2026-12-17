@@ -1,0 +1,433 @@
+// Orbit iOS helper. MIT License, see the repository's LICENSE.
+//
+// A UI-test "test" that never ends: it serves HTTP on $ORBIT_HOST:$ORBIT_PORT and drives the
+// screen with XCUITest. On a simulator the host is 127.0.0.1 (simulators share the Mac's
+// network); on a real device it is the device's CoreDevice tunnel address, reachable only from
+// the Mac it is plugged into. Orbit starts it with `xcodebuild test-without-building` and stops
+// it with GET /quit or by killing xcodebuild.
+//
+// Requests (one per connection, answered with `Connection: close`):
+//   GET /ping                         -> "orbit-ios 1"
+//   GET /tree?app=<bundle id>         -> uiautomator-style XML of the app (points, not pixels),
+//                                        plus a SpringBoard alert on top of it, if any
+//   GET /foreground?candidates=a,b    -> the candidate running in the foreground, else springboard
+//   GET /tap?x=&y=                    tap at a screen point
+//   GET /press?x=&y=&ms=              long press
+//   GET /swipe?x1=&y1=&x2=&y2=&ms=    press, drag, release
+//   GET /type?app=&text=<base64>      type into the focused field
+//   GET /key?app=&name=home|back|enter|delete&count=   (back taps the navigation bar's back button)
+//   GET /keyboard?app=                -> "true"/"false"
+//   GET /hidekeyboard?app=            close the keyboard: its Hide/Done key, else a tap on an
+//                                     empty spot above it (never on a control)
+//   GET /screenshot                   -> base64 PNG of the screen (real devices; simctl on simulators)
+//   GET /frame?w=<max px>&q=<0-100>   -> base64 JPEG of the screen, scaled down (live preview)
+//   GET /launch?app=&args=<base64 of NUL-separated arguments>   (re)start an app and wait for it
+//   GET /terminate?app=               stop an app if it runs
+//   GET /quit
+// Errors answer 500 with a one-line message.
+
+import Foundation
+import Network
+import XCTest
+
+final class OrbitRunner: XCTestCase {
+    func testServe() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let portText = env["ORBIT_PORT"], let port = NWEndpoint.Port(portText) else {
+            XCTFail("ORBIT_PORT is not set")
+            return
+        }
+        // If Orbit is killed outright it cannot say /quit: end after this long without requests.
+        let idle = TimeInterval(env["ORBIT_IDLE_SECS"] ?? "") ?? 300
+        let host = env["ORBIT_HOST"].flatMap { $0.isEmpty ? nil : $0 } ?? "127.0.0.1"
+        let server = try Server(host: host, port: port)
+        server.start()
+        print("ORBIT_IOS_READY \(portText)")
+        // XCUITest calls must run on the main thread: the server hands requests to it.
+        var last = Date()
+        while !server.done {
+            if server.drain() {
+                last = Date()
+            } else if Date().timeIntervalSince(last) > idle {
+                print("ORBIT_IOS_IDLE: no request for \(Int(idle)) s, stopping")
+                break
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+}
+
+final class Server {
+    /// Processes that show system alerts over an app: permission prompts, then "Save Password?".
+    /// The driver keeps the same list (`ALERT_HOSTS`).
+    static let alertHosts = ["com.apple.springboard", "com.apple.SafariViewService"]
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "orbit-http")
+    private var pending: [(String, [String: String], (Int, String) -> Void)] = []
+    private let lock = NSLock()
+    var done = false
+
+    init(host: String, port: NWEndpoint.Port) throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
+        params.allowLocalEndpointReuse = true
+        listener = try NWListener(using: params)
+    }
+
+    func start() {
+        listener.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        listener.start(queue: queue)
+    }
+
+    private func accept(_ c: NWConnection) {
+        c.start(queue: queue)
+        read(c, buffer: Data())
+    }
+
+    private func read(_ c: NWConnection, buffer: Data) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, eof, err in
+            guard let self else { return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            if let end = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let head = String(decoding: buf[..<end.lowerBound], as: UTF8.self)
+                let (path, query) = Server.parse(head)
+                self.enqueue(path, query) { code, body in
+                    let bytes = Data(body.utf8)
+                    let reason = code == 200 ? "OK" : "Error"
+                    var out = Data("HTTP/1.1 \(code) \(reason)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(bytes.count)\r\nConnection: close\r\n\r\n".utf8)
+                    out.append(bytes)
+                    c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
+                }
+            } else if eof || err != nil {
+                c.cancel()
+            } else {
+                self.read(c, buffer: buf)
+            }
+        }
+    }
+
+    static func parse(_ head: String) -> (String, [String: String]) {
+        let first = head.split(separator: "\r\n").first.map(String.init) ?? ""
+        let target = first.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+        let comps = URLComponents(string: target)
+        var q: [String: String] = [:]
+        for item in comps?.queryItems ?? [] { q[item.name] = item.value ?? "" }
+        return (comps?.path ?? target, q)
+    }
+
+    private func enqueue(_ path: String, _ q: [String: String], _ reply: @escaping (Int, String) -> Void) {
+        lock.lock()
+        pending.append((path, q, reply))
+        lock.unlock()
+    }
+
+    /// Run queued requests on the main thread. Returns whether there were any.
+    @discardableResult
+    func drain() -> Bool {
+        lock.lock()
+        let work = pending
+        pending.removeAll()
+        lock.unlock()
+        for (path, q, reply) in work {
+            do {
+                reply(200, try handle(path, q))
+            } catch {
+                reply(500, "\(error)".replacingOccurrences(of: "\n", with: " "))
+            }
+        }
+        return !work.isEmpty
+    }
+
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private func num(_ q: [String: String], _ k: String) throws -> Double {
+        guard let v = q[k], let d = Double(v) else { throw Failure(description: "missing number \(k)") }
+        return d
+    }
+
+    private func app(_ q: [String: String]) -> XCUIApplication {
+        let id = q["app"].flatMap { $0.isEmpty ? nil : $0 } ?? "com.apple.springboard"
+        return XCUIApplication(bundleIdentifier: id)
+    }
+
+    /// A screen point, as a coordinate any app can tap (springboard covers the whole screen).
+    private func point(_ x: Double, _ y: Double) -> XCUICoordinate {
+        XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            .coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            .withOffset(CGVector(dx: x, dy: y))
+    }
+
+    private func handle(_ path: String, _ q: [String: String]) throws -> String {
+        switch path {
+        case "/ping":
+            return "orbit-ios 1"
+        case "/tree":
+            let a = app(q)
+            let snap = try a.snapshot()
+            var out = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">"
+            Server.node(&out, snap, index: 0, bundle: q["app"] ?? "com.apple.springboard", depth: 0)
+            // System alerts belong to other processes, not the app: add the one on top so flows
+            // can tap "Allow" or "Not Now" and Orbit can report it.
+            if (q["app"] ?? "com.apple.springboard") != "com.apple.springboard" {
+                for host in Server.alertHosts where host != q["app"] {
+                    let owner = XCUIApplication(bundleIdentifier: host)
+                    // Asking an app that is not in front for its alerts is slow.
+                    guard host == "com.apple.springboard" || owner.state == .runningForeground else { continue }
+                    let alert = owner.alerts.firstMatch
+                    if alert.exists, let alertSnap = try? alert.snapshot() {
+                        Server.node(&out, alertSnap, index: 1, bundle: host, depth: 0)
+                        break
+                    }
+                }
+            }
+            out += "</hierarchy>"
+            return out
+        case "/foreground":
+            for id in (q["candidates"] ?? "").split(separator: ",") where !id.isEmpty {
+                if XCUIApplication(bundleIdentifier: String(id)).state == .runningForeground {
+                    return String(id)
+                }
+            }
+            return "com.apple.springboard"
+        case "/tap":
+            point(try num(q, "x"), try num(q, "y")).tap()
+            return ""
+        case "/press":
+            point(try num(q, "x"), try num(q, "y")).press(forDuration: try num(q, "ms") / 1000)
+            return ""
+        case "/swipe":
+            let from = point(try num(q, "x1"), try num(q, "y1"))
+            let to = point(try num(q, "x2"), try num(q, "y2"))
+            // A short hold before the drag, then a velocity that matches the requested duration.
+            let secs = max(try num(q, "ms") / 1000, 0.05)
+            let dist = hypot(try num(q, "x2") - num(q, "x1"), try num(q, "y2") - num(q, "y1"))
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: XCUIGestureVelocity(dist / secs), thenHoldForDuration: 0)
+            return ""
+        case "/type":
+            guard let b64 = q["text"], let data = Data(base64Encoded: b64), let text = String(data: data, encoding: .utf8) else {
+                throw Failure(description: "text is not base64 UTF-8")
+            }
+            app(q).typeText(text)
+            return ""
+        case "/key":
+            let count = Int(q["count"] ?? "1") ?? 1
+            switch q["name"] ?? "" {
+            case "home":
+                XCUIDevice.shared.press(.home)
+            case "back":
+                // iOS has no back key: use the navigation bar's back button, like a person would.
+                // Right after a tap the new screen may still be sliding in: wait for its bar.
+                let button = app(q).navigationBars.firstMatch.buttons.firstMatch
+                guard button.waitForExistence(timeout: 3) else {
+                    throw Failure(description: "there is no back button on this screen")
+                }
+                button.tap()
+            case "enter":
+                app(q).typeText("\n")
+            case "delete":
+                app(q).typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: count))
+            default:
+                throw Failure(description: "key \(q["name"] ?? "") has no iOS equivalent")
+            }
+            return ""
+        case "/keyboard":
+            return app(q).keyboards.count > 0 ? "true" : "false"
+        case "/hidekeyboard":
+            let a = app(q)
+            let kb = a.keyboards.firstMatch
+            if !kb.exists {
+                return "ok"
+            }
+            let gone = { () -> Bool in
+                let deadline = Date().addingTimeInterval(1.0)
+                while Date() < deadline {
+                    if !kb.exists { return true }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                return false
+            }
+            for b in [kb.buttons["Hide keyboard"], kb.buttons["Dismiss keyboard"], a.toolbars.buttons["Done"]] where b.exists && b.isHittable {
+                b.tap()
+                if gone() { return "ok" }
+            }
+            // Many apps close the keyboard when the user taps outside the field. Tap a spot just
+            // above the keyboard that is not inside any control.
+            let snap = try a.snapshot()
+            var controls: [CGRect] = []
+            Server.collectControls(snap, into: &controls)
+            let top = kb.frame.minY
+            let width = a.frame.width
+            var tries = 0
+            for y in stride(from: top - 16, to: CGFloat(80), by: -28) where tries < 3 {
+                for x in [width / 2, width * 0.12, width * 0.88] {
+                    let p = CGPoint(x: x, y: y)
+                    if controls.contains(where: { $0.contains(p) }) { continue }
+                    point(Double(x), Double(y)).tap()
+                    tries += 1
+                    if gone() { return "ok" }
+                    break
+                }
+            }
+            throw Failure(description: "the keyboard could not be hidden: it has no Hide or Done key and tapping outside the field did not close it; close it in the flow (e.g. `key: enter`)")
+        case "/screenshot":
+            return XCUIScreen.main.screenshot().pngRepresentation.base64EncodedString()
+        case "/frame":
+            let image = XCUIScreen.main.screenshot().image
+            let maxW = CGFloat(Double(q["w"] ?? "") ?? 0)
+            let quality = CGFloat((Double(q["q"] ?? "") ?? 70) / 100)
+            let px = image.size.width * image.scale
+            var out = image
+            if maxW > 0 && px > maxW {
+                let ratio = maxW / px
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let size = CGSize(width: maxW, height: (image.size.height * image.scale * ratio).rounded())
+                out = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                    image.draw(in: CGRect(origin: .zero, size: size))
+                }
+            }
+            guard let jpeg = out.jpegData(compressionQuality: quality) else {
+                throw Failure(description: "the screen could not be encoded")
+            }
+            return jpeg.base64EncodedString()
+        case "/launch":
+            let a = app(q)
+            var args: [String] = []
+            if let b64 = q["args"], !b64.isEmpty {
+                guard let data = Data(base64Encoded: b64), let text = String(data: data, encoding: .utf8) else {
+                    throw Failure(description: "args is not base64 UTF-8")
+                }
+                args = text.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+            }
+            a.launchArguments = args
+            // launch() stops a running copy first and waits until the app is idle.
+            a.launch()
+            return ""
+        case "/terminate":
+            let a = app(q)
+            if a.state != .notRunning {
+                a.terminate()
+            }
+            return ""
+        case "/quit":
+            done = true
+            return ""
+        default:
+            throw Failure(description: "unknown request \(path)")
+        }
+    }
+
+    static func typeName(_ t: XCUIElement.ElementType) -> String {
+        switch t {
+        case .application: return "Application"
+        case .window: return "Window"
+        case .other: return "Other"
+        case .button: return "Button"
+        case .staticText: return "StaticText"
+        case .textField: return "TextField"
+        case .secureTextField: return "SecureTextField"
+        case .searchField: return "SearchField"
+        case .textView: return "TextView"
+        case .image: return "Image"
+        case .cell: return "Cell"
+        case .table: return "Table"
+        case .collectionView: return "CollectionView"
+        case .scrollView: return "ScrollView"
+        case .navigationBar: return "NavigationBar"
+        case .tabBar: return "TabBar"
+        case .toolbar: return "Toolbar"
+        case .switch: return "Switch"
+        case .toggle: return "Toggle"
+        case .slider: return "Slider"
+        case .link: return "Link"
+        case .alert: return "Alert"
+        case .sheet: return "Sheet"
+        case .keyboard: return "Keyboard"
+        case .key: return "Key"
+        case .webView: return "WebView"
+        case .icon: return "Icon"
+        case .segmentedControl: return "SegmentedControl"
+        case .picker: return "Picker"
+        case .pickerWheel: return "PickerWheel"
+        case .activityIndicator: return "ActivityIndicator"
+        case .progressIndicator: return "ProgressIndicator"
+        default: return "Element\(t.rawValue)"
+        }
+    }
+
+    static func esc(_ s: String) -> String {
+        var o = ""
+        for ch in s.unicodeScalars {
+            switch ch {
+            case "&": o += "&amp;"
+            case "<": o += "&lt;"
+            case ">": o += "&gt;"
+            case "\"": o += "&quot;"
+            case "\n": o += "&#10;"
+            case "\r": o += "&#13;"
+            case "\t": o += "&#9;"
+            default:
+                if ch.value >= 0x20 { o.unicodeScalars.append(ch) }
+            }
+        }
+        return o
+    }
+
+    /// Frames of everything a tap could trigger, so a "tap outside" never hits one.
+    static func collectControls(_ s: XCUIElementSnapshot, into out: inout [CGRect]) {
+        let interactive: [XCUIElement.ElementType] = [
+            .button, .cell, .link, .switch, .toggle, .textField, .secureTextField, .searchField, .textView,
+            .slider, .stepper, .picker, .segmentedControl, .tab, .menuItem, .keyboard, .key,
+        ]
+        if interactive.contains(s.elementType) {
+            out.append(s.frame)
+        }
+        for c in s.children {
+            collectControls(c, into: &out)
+        }
+    }
+
+    /// `hasFocus` is the focus engine's; the field that receives typing has `hasKeyboardFocus`,
+    /// which XCTest keeps private. Without it a field looks unfocused whenever no on-screen
+    /// keyboard is shown (a simulator using the Mac's keyboard, an iPad with a hardware one).
+    static func isFocused(_ s: XCUIElementSnapshot) -> Bool {
+        if s.hasFocus { return true }
+        let key = "hasKeyboardFocus"
+        guard let o = s as? NSObject, o.responds(to: NSSelectorFromString(key)) else { return false }
+        return (o.value(forKey: key) as? Bool) ?? false
+    }
+
+    static func node(_ out: inout String, _ s: XCUIElementSnapshot, index: Int, bundle: String, depth: Int) {
+        let type = typeName(s.elementType)
+        let value = (s.value as? String) ?? ""
+        let isText = [.textField, .secureTextField, .searchField, .textView].contains(s.elementType)
+        // Visible text: a field's typed value (its label, often the placeholder, goes to desc),
+        // otherwise the label.
+        let text = isText ? value : s.label
+        let desc = isText ? s.label : ""
+        let f = s.frame
+        let clickable = [.button, .cell, .link, .switch, .toggle, .textField, .secureTextField, .searchField, .icon, .key].contains(s.elementType)
+        let scrollable = [.scrollView, .table, .collectionView, .webView].contains(s.elementType)
+        let checked = (s.elementType == .switch || s.elementType == .toggle) && value == "1"
+        out += "<node index=\"\(index)\" text=\"\(esc(text))\" resource-id=\"\(esc(s.identifier))\" class=\"\(type)\" package=\"\(esc(bundle))\" content-desc=\"\(esc(desc))\""
+        out += " checkable=\"\(s.elementType == .switch || s.elementType == .toggle)\" checked=\"\(checked)\" clickable=\"\(clickable)\" enabled=\"\(s.isEnabled)\""
+        out += " focusable=\"\(isText)\" focused=\"\(isFocused(s))\" scrollable=\"\(scrollable)\" long-clickable=\"false\" password=\"\(s.elementType == .secureTextField)\" selected=\"\(s.isSelected)\""
+        if let hint = s.placeholderValue, !hint.isEmpty {
+            out += " hint=\"\(esc(hint))\""
+        }
+        out += " bounds=\"[\(Int(f.minX.rounded())),\(Int(f.minY.rounded()))][\(Int(f.maxX.rounded())),\(Int(f.maxY.rounded()))]\""
+        if s.children.isEmpty || depth > 80 {
+            out += "/>"
+            return
+        }
+        out += ">"
+        for (i, c) in s.children.enumerated() {
+            node(&out, c, index: i, bundle: bundle, depth: depth + 1)
+        }
+        out += "</node>"
+    }
+}

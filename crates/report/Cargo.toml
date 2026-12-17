@@ -1,0 +1,18 @@
+[package]
+name = "orbit-report"
+description = "Orbit run reports: JSON, JUnit XML and a self-contained HTML page"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+orbit-core.workspace = true
+orbit-runner.workspace = true
+orbit-scheduler.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+# Runs on any Android 12+ phone or emulator, using only the system Settings app.
+# Read-only: it opens pages and searches, and changes no setting.
+#   orbit run examples/android/settings.yaml
+name: Settings tour
+app: com.android.settings
+platform: android
+tags: [android, smoke]
+steps:
+  - launch
+  - tap: "Network & internet"
+  - assert: { visible: { text: { regex: "^(Internet|Airplane mode)$" } } }
+  - back
+  # Scroll the main list until the last entry ("About phone", or "About emulated device").
+  # The About page itself is not read: it never goes idle, so uiautomator cannot dump it.
+  - scroll_until: { visible: { text: { regex: "^About " } }, max: 12 }
+  - tap: { id: search_action_bar }
+  - type: battery
+  - assert: { visible: { text: { regex: "(?i)^battery$" } }, timeout: 15s }
+  - hide_keyboard
+teardown:
+  - stop

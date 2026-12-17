@@ -1,0 +1,110 @@
+# iOS simulators and devices
+
+Orbit runs the same flows on booted iOS simulators and on connected iPhones and iPads (macOS
+with Xcode; devices need iOS 17+ and Xcode 15+).
+
+```sh
+xcrun simctl boot <UDID>                     # or open Simulator.app
+orbit devices                                # booted simulators are listed with platform ios
+orbit inspect -d <UDID>                      # what is on screen, with a selector per element
+orbit run examples/ios/settings.yaml -d <UDID> -v
+orbit run flows/ -d <UDID1> -d <UDID2>       # several simulators in parallel
+orbit-desktop                                # booted simulators appear in the device list
+```
+
+A simulator or device is used only when it is named with `-d` (UDID or name), so one you have
+open for other work is never picked by accident.
+
+## Real iPhones and iPads
+
+Any iPhone or iPad with iOS 17 or newer works. Connect it and select it in the desktop app: until
+it is ready, a checklist shows in place of its screen, and its steps tick by themselves.
+`orbit doctor` prints the same list.
+
+| Step | What to do |
+| --- | --- |
+| Connected and paired | Cable, unlock, tap "Trust This Computer" |
+| Developer Mode on | Settings > Privacy & Security > Developer Mode (the device restarts) |
+| Choose who signs Orbit's helper | Sign in to Xcode (Settings > Accounts; a free account works). With several teams, pick one: it is remembered in `~/Library/Application Support/orbit/ios-team` for the CLI too. `ORBIT_IOS_TEAM=<team id>` overrides it |
+| Install the helper | Nothing: Orbit builds and installs it (about a minute the first time) |
+| Trust the developer on the device | Settings > General > VPN & Device Management > your Apple Development account > Trust. Asked only if the device refuses the helper |
+
+iOS does not say whether a developer is trusted, so the last step is ticked only once the helper
+has answered. `orbit run` never picks a device that is not ready; naming one with `-d` says which
+step is missing.
+
+On a device the helper listens on the device's CoreDevice tunnel address, which only the Mac it
+is connected to can reach. Apps are started and stopped through the helper (`XCUIApplication`),
+screenshots come from the helper, and `devicectl` checks which apps are installed. Not available
+on devices: `launch: { clear: true }` (iOS does not allow clearing another app's data; reinstall
+it instead) and `permissions:` at launch (answer the prompt in the flow).
+
+## How it works
+
+- `xcrun simctl` launches and stops apps, takes screenshots, grants and revokes permissions,
+  and clears app data (empties the data container's Documents, Library and tmp).
+- Screen reads, taps, swipes, typing and keys go through a small XCTest UI-test helper
+  (`agent-ios/`). It serves HTTP on `127.0.0.1:<port>`; simulators share the Mac's network, so
+  no forwarding is needed. Its tree is converted to the same element model as Android, with
+  XCUITest types as classes (`Button`, `StaticText`, `TextField`, `SearchField`, …),
+  `identifier` as `id`, and `label` as `text`. Text fields are the exception: their typed
+  `value` is the `text` and their `label` (the placeholder, such as "Search") is the `desc`,
+  so `tap: { desc: Search }` finds a search field.
+- The helper is built once per Xcode version and helper source into
+  `~/Library/Caches/orbit/ios-runner/<hash>` (about 11 s, about 120 MB). Older builds are
+  removed. It is started on the first `launch` (about 10–17 s), and ends on `/quit`, when Orbit
+  exits, or by itself after 300 s without requests (if Orbit was killed outright).
+- Coordinates are points, not pixels.
+
+## System alerts
+
+Permission prompts ("Allow “Maps” to use your location?") belong to SpringBoard, not the app.
+The helper adds the alert on top of the app's tree, so a flow answers it like any button:
+
+```yaml
+- assert: { visible: { text: { contains: "location" } } }
+- tap: "Allow While Using App"
+```
+
+After a login iOS may ask "Save Password?". That prompt comes from another system process, and the
+helper adds it the same way. It does not always appear, so answer it with an optional step:
+
+```yaml
+- tap: Not Now
+  optional: true
+  timeout: 15s
+```
+
+When a step cannot find its element while an alert is showing, the error names the alert. On
+simulators `launch: { permissions: grant }` avoids most prompts. See
+`examples/ios/permission-prompt.yaml`.
+
+## Keys
+
+`home`, `back` (taps the navigation bar's back button; iOS has no back key), `enter` and
+`delete` work. Other keys fail with "has no iOS equivalent".
+
+## Measured (Xcode 27.2, iOS 27.2 simulator, Apple silicon, 2026-12-11)
+
+| | |
+| --- | --- |
+| Helper start | 10–17 s the first time in a run |
+| Screen read | p50 100 ms (70–140 ms); the helper starts during `launch`, so the first step after it is not slowed |
+| `examples/ios/settings.yaml` | passes, 16–27 s per run; 2 simulators at once 35–37 s |
+| Desktop `--selftest-ios` | 9 of 10 runs passed (one tap errored after 1.1 s, not reproduced) |
+
+## Limits
+
+- `hide_keyboard` is not supported while the keyboard is up (iOS has no generic way); tap
+  outside the field or press `enter`.
+- No settled-screen signal from the helper: the runner compares two reads instead, which adds
+  about one read (100 ms) per step.
+- Real devices: verified up to the trust step on an iPad (10th gen, iOS 27.2.1); the checklist
+  was tested with simulated devices only.
+- `back` on an iPad can tap the wrong button in a split view.
+
+## Background on real devices (research, 2026-12-11)
+
+Sources: [Appium XCUITest real-device configuration](https://appium.github.io/appium-xcuitest-driver/9.3/preparation/real-device-config),
+[Appium: run a preinstalled WebDriverAgent](https://appium.github.io/appium-xcuitest-driver/11.4/guides/run-preinstalled-wda/),
+[Apple: interacting with devices using the command line](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line).

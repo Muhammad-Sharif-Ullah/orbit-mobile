@@ -1,0 +1,400 @@
+//! Pop-up menus: the device dropdown, the project switcher and the explorer's right-click
+//! menu. One menu is open at a time; a click anywhere else closes it.
+
+use std::path::PathBuf;
+
+use gpui::{
+    AnyElement, ClickEvent, ClipboardItem, Context, FontWeight, MouseButton, Pixels, Point as GPoint, PromptLevel,
+    Window, anchored, deferred, div, prelude::*, px,
+};
+
+use super::{Page, Studio};
+use crate::theme::{ACCENT, FAIL, FAINT, HOVER, LINE, MENU, MUTED, Role, TEXT, c, dot};
+
+/// Which menu is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Menu {
+    Device,
+    /// Next to Run Test.
+    Run,
+    Project,
+    /// A file or folder in the explorer (`true` for a folder).
+    Entry(PathBuf, bool),
+    /// Empty space in the explorer: the project folder itself.
+    Explorer,
+}
+
+/// What a menu item does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    SelectDevice(usize),
+    RescanDevices,
+    ShowDevices,
+    OpenProject(PathBuf),
+    ChooseProject,
+    OpenFile(PathBuf),
+    RunFile(PathBuf),
+    NewFlow(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
+    Duplicate(PathBuf),
+    Trash(PathBuf),
+    CopyPath(PathBuf),
+    Reveal(PathBuf),
+    CollapseAll,
+    RunAll,
+    RunFrom(usize),
+    Open,
+    Save,
+    /// Show taps and scrolls while the open flow runs, or not.
+    Touches(bool),
+}
+
+enum Row {
+    Title(String),
+    Item { label: String, hint: String, icon: Option<Role>, check: bool, danger: bool, enabled: bool, action: Action },
+    Separator,
+}
+
+fn item(label: impl Into<String>, action: Action) -> Row {
+    Row::Item {
+        label: label.into(),
+        hint: String::new(),
+        icon: None,
+        check: false,
+        danger: false,
+        enabled: true,
+        action,
+    }
+}
+
+impl Studio {
+    pub(super) fn open_menu(&mut self, menu: Menu, at: GPoint<Pixels>, cx: &mut Context<Self>) {
+        self.menu = Some((menu, at));
+        cx.notify();
+    }
+
+    fn menu_rows(&self, menu: &Menu) -> Vec<Row> {
+        let idle = self.run_cancel.is_none();
+        match menu {
+            Menu::Device => {
+                let mut rows = vec![Row::Title(format!("DEVICES · {}", self.devices.len()))];
+                for (i, d) in self.devices.iter().enumerate() {
+                    let (kind, _) = super::explorer::device_kind(&d.info);
+                    let name = if d.info.name.is_empty() { d.info.id.to_string() } else { d.info.name.clone() };
+                    let os =
+                        if d.info.os_version.is_empty() { String::new() } else { format!(" {}", d.info.os_version) };
+                    rows.push(Row::Item {
+                        label: name,
+                        hint: if d.info.status.is_online() {
+                            format!("{kind}{os}")
+                        } else {
+                            format!("{kind} · {}", orbit_studio::setup::status_label(&d.info))
+                        },
+                        icon: Some(super::setup_view::status_color(&d.info)),
+                        check: self.selected == Some(i),
+                        danger: false,
+                        enabled: true,
+                        action: Action::SelectDevice(i),
+                    });
+                }
+                if self.devices.is_empty() {
+                    rows.push(Row::Title("No devices found".into()));
+                }
+                rows.push(Row::Separator);
+                rows.push(item("Rescan devices", Action::RescanDevices));
+                rows.push(item("Device Manager…", Action::ShowDevices));
+                rows
+            }
+            Menu::Run => {
+                let steps = self.doc.step_count().unwrap_or(0);
+                let ready = self.devices.iter().filter(|d| d.info.status.is_online()).count();
+                let row = |label: String, hint: &str, check: bool, enabled: bool, action: Action| Row::Item {
+                    label,
+                    hint: hint.into(),
+                    icon: None,
+                    check,
+                    danger: false,
+                    enabled,
+                    action,
+                };
+                let can_run = idle && steps > 0 && ready > 0;
+                let mut rows =
+                    vec![row(format!("Run on all {ready} devices"), "", false, can_run && ready > 1, Action::RunAll)];
+                if let Some(i) = self.selected_step.filter(|i| *i < steps) {
+                    rows.push(row(format!("Run from step {}", i + 1), "⇧⌘R", false, can_run, Action::RunFrom(i)));
+                }
+                let shown = orbit_studio::pointer::shown_in(&self.doc.text());
+                rows.extend([
+                    Row::Separator,
+                    row("Show taps and scrolls".into(), "in this file", shown, idle, Action::Touches(!shown)),
+                    Row::Separator,
+                    row("Open…".into(), "", false, idle, Action::Open),
+                    row("Save".into(), "⌘S", false, true, Action::Save),
+                ]);
+                rows
+            }
+            Menu::Project => {
+                let mut rows = vec![Row::Title("RECENT PROJECTS".into())];
+                for p in self.recent.iter().take(8) {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    rows.push(Row::Item {
+                        label: name,
+                        hint: p.display().to_string(),
+                        icon: None,
+                        check: *p == self.root,
+                        danger: false,
+                        enabled: true,
+                        action: Action::OpenProject(p.clone()),
+                    });
+                }
+                rows.push(Row::Separator);
+                rows.push(item("Open Folder…", Action::ChooseProject));
+                rows
+            }
+            Menu::Entry(path, true) => vec![
+                item("New Flow", Action::NewFlow(path.clone())),
+                item("New Folder", Action::NewFolder(path.clone())),
+                Row::Separator,
+                item("Rename", Action::Rename(path.clone())),
+                item("Copy Path", Action::CopyPath(path.clone())),
+                item("Show in Finder", Action::Reveal(path.clone())),
+                Row::Separator,
+                Row::Item {
+                    label: "Move to Trash".into(),
+                    hint: String::new(),
+                    icon: None,
+                    check: false,
+                    danger: true,
+                    enabled: idle,
+                    action: Action::Trash(path.clone()),
+                },
+            ],
+            Menu::Entry(path, false) => vec![
+                Row::Item {
+                    label: "Run Test".into(),
+                    hint: "⌘R".into(),
+                    icon: None,
+                    check: false,
+                    danger: false,
+                    enabled: idle && self.device().is_some(),
+                    action: Action::RunFile(path.clone()),
+                },
+                item("Open", Action::OpenFile(path.clone())),
+                Row::Separator,
+                item("New Flow", Action::NewFlow(path.parent().map(PathBuf::from).unwrap_or_default())),
+                item("Duplicate", Action::Duplicate(path.clone())),
+                item("Rename", Action::Rename(path.clone())),
+                Row::Separator,
+                item("Copy Path", Action::CopyPath(path.clone())),
+                item("Show in Finder", Action::Reveal(path.clone())),
+                Row::Separator,
+                Row::Item {
+                    label: "Move to Trash".into(),
+                    hint: String::new(),
+                    icon: None,
+                    check: false,
+                    danger: true,
+                    enabled: idle,
+                    action: Action::Trash(path.clone()),
+                },
+            ],
+            Menu::Explorer => vec![
+                item("New Flow", Action::NewFlow(self.root.clone())),
+                item("New Folder", Action::NewFolder(self.root.clone())),
+                Row::Separator,
+                item("Collapse All", Action::CollapseAll),
+                item("Show in Finder", Action::Reveal(self.root.clone())),
+            ],
+        }
+    }
+
+    /// The open menu and the invisible layer that closes it, drawn above everything.
+    pub(super) fn menu_layer(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some((menu, at)) = &self.menu else { return Vec::new() };
+        let close = |s: &mut Self, cx: &mut Context<Self>| {
+            s.menu = None;
+            cx.notify();
+        };
+        let shield = div()
+            .id("menu-shield")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| close(s, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, _, _, cx| close(s, cx)));
+        let mut list = div()
+            .id("menu")
+            .occlude()
+            .min_w(px(230.))
+            .max_w(px(420.))
+            .py_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(c(MENU))
+            .border_1()
+            .border_color(c(LINE))
+            .shadow_lg()
+            .text_sm();
+        for (i, row) in self.menu_rows(menu).into_iter().enumerate() {
+            list = list.child(match row {
+                Row::Title(t) => div()
+                    .px_3()
+                    .pt_1()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(FAINT))
+                    .child(t)
+                    .into_any_element(),
+                Row::Separator => div().my_1().h(px(1.)).bg(c(LINE)).into_any_element(),
+                Row::Item { label, hint, icon, check, danger, enabled, action } => div()
+                    .id(("menu-item", i))
+                    .mx_1()
+                    .px_2()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .text_color(c(if !enabled {
+                        FAINT
+                    } else if danger {
+                        FAIL
+                    } else {
+                        TEXT
+                    }))
+                    .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(c(HOVER))))
+                    .child(div().w(px(12.)).text_color(c(ACCENT)).child(if check { "✓" } else { "" }))
+                    .children(icon.map(dot))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(div().max_w(px(180.)).truncate().text_xs().text_color(c(MUTED)).child(hint))
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
+                            s.menu = None;
+                            s.menu_action(action.clone(), window, cx);
+                            cx.notify();
+                        }))
+                    })
+                    .into_any_element(),
+            });
+        }
+        vec![
+            shield.into_any_element(),
+            deferred(anchored().position(*at).snap_to_window_with_margin(px(8.)).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        ]
+    }
+
+    pub(super) fn menu_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        use orbit_studio::files;
+        match action {
+            Action::SelectDevice(i) => self.select_device(i, cx),
+            Action::RescanDevices => self.rescan(cx),
+            Action::ShowDevices => self.go(Page::Devices, cx),
+            Action::OpenProject(dir) => self.open_project(dir, cx),
+            Action::ChooseProject => self.choose_project(cx),
+            Action::OpenFile(p) => {
+                self.page = Page::Explorer;
+                self.open_path(p, cx);
+            }
+            Action::RunFile(p) => {
+                self.page = Page::Explorer;
+                self.open_path(p.clone(), cx);
+                if self.doc.path() == p {
+                    self.run_flow(false, cx);
+                }
+            }
+            Action::NewFlow(dir) => {
+                let text = orbit_flow::FlowDoc::template("New flow", self.default_app().as_deref());
+                match files::create_flow(&dir, &text) {
+                    Ok(p) => {
+                        self.collapsed.remove(&dir);
+                        self.page = Page::Explorer;
+                        self.open_path(p.clone(), cx);
+                        self.start_rename(p, window, cx);
+                        self.scan_files(cx);
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Action::NewFolder(dir) => match files::create_folder(&dir) {
+                Ok(p) => {
+                    self.collapsed.remove(&dir);
+                    self.start_rename(p, window, cx);
+                    self.scan_files(cx);
+                }
+                Err(e) => self.status = e,
+            },
+            Action::Rename(p) => self.start_rename(p, window, cx),
+            Action::Duplicate(p) => match files::duplicate(&p) {
+                Ok(copy) => {
+                    self.status = format!("copied to {}", copy.display());
+                    self.scan_files(cx);
+                }
+                Err(e) => self.status = e,
+            },
+            Action::Trash(p) => self.confirm_trash(p, window, cx),
+            Action::CopyPath(p) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()));
+                self.status = format!("copied {}", p.display());
+            }
+            Action::Reveal(p) => cx.reveal_path(&p),
+            Action::RunAll => self.run_flow(true, cx),
+            Action::RunFrom(i) => self.run_from(i, cx),
+            Action::Open => self.open(cx),
+            Action::Save => self.save(cx),
+            Action::Touches(on) => {
+                let text = orbit_studio::pointer::set_in(&self.doc.text(), on);
+                self.doc = orbit_flow::FlowDoc::new(text, self.doc.path().to_path_buf());
+                self.after_edit(cx);
+            }
+            Action::CollapseAll => {
+                self.collapsed = self.tree.iter().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ask, then move a file or folder to the Trash.
+    fn confirm_trash(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Move “{name}” to the Trash?"),
+            Some("You can put it back from the Trash."),
+            &["Move to Trash", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |s, cx| {
+                match orbit_studio::files::move_to_trash(&path) {
+                    Ok(_) => {
+                        s.status = format!("moved {} to the Trash", path.display());
+                        s.forget_path(&path, cx);
+                    }
+                    Err(e) => s.status = e,
+                }
+                s.scan_files(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The app of the open flow, for new flows next to it.
+    fn default_app(&self) -> Option<String> {
+        self.doc
+            .text()
+            .lines()
+            .find_map(|l| l.strip_prefix("app:").map(|v| v.trim().trim_matches('"').to_string()))
+            .filter(|a| !a.is_empty() && !a.starts_with('{'))
+    }
+}

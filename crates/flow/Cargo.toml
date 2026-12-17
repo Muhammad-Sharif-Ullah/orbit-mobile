@@ -1,0 +1,28 @@
+[package]
+name = "orbit-flow"
+description = "Orbit flow format: YAML parser, validator, variables, expressions and data tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["script"]
+# Expressions beyond plain variable names (`${count + 1}`, `when: { expr: ... }`, `script:`).
+script = ["dep:rhai"]
+
+[dependencies]
+orbit-core.workspace = true
+orbit-driver.workspace = true
+saphyr.workspace = true
+thiserror.workspace = true
+csv.workspace = true
+rhai = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

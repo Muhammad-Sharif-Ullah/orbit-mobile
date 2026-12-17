@@ -1,0 +1,20 @@
+[package]
+name = "orbit-core"
+description = "Shared types for Orbit mobile test automation: devices, elements, selectors, events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+roxmltree.workspace = true
+regex-lite.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

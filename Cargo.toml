@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+# The desktop app (apps/desktop) needs a GUI toolchain; build it with `-p orbit-desktop`.
+default-members = ["crates/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+# GUI only (apps/desktop). Pinned exactly: gpui is pre-1.0 and breaks between releases.
+gpui = "=0.3.0"
+# Without "wayland" and "x11" GPUI opens no window on Linux; on other systems they do nothing.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+orbit-core = { path = "crates/core" }
+orbit-driver = { path = "crates/driver" }
+orbit-adb = { path = "crates/adb" }
+orbit-android = { path = "crates/android-driver" }
+orbit-ios = { path = "crates/ios-driver" }
+orbit-mock = { path = "crates/mock-driver" }
+orbit-runner = { path = "crates/runner" }
+orbit-scheduler = { path = "crates/scheduler" }
+orbit-report = { path = "crates/report" }
+orbit-studio = { path = "crates/studio" }
+orbit-flow = { path = "crates/flow" }
+
+thiserror = "2.0.21"
+anyhow = "1"
+async-trait = "0.1.92"
+tokio = { version = "1.54", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
+roxmltree = "0.21.2"
+regex-lite = "0.1.9"
+saphyr = "0.4.1"
+rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_module", "no_custom_syntax", "no_time"] }
+csv = "1.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4.6", features = ["derive"] }
+clap_complete = "4.6"
+clap_mangen = "0.3"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# For the opt-level comparison in docs/SIZE.md.
+[profile.release-o3]
+inherits = "release"
+opt-level = 3

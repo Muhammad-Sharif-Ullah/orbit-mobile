@@ -1,0 +1,15 @@
+# Signs in and checks the home screen. Runs against the mock app or a real build of it.
+name: Login
+app: com.example.login
+tags: [smoke]
+env: { USER: demo, PASSWORD: secret }
+steps:
+  - launch: { clear: true }
+  - tap: { id: username }
+  - type: "${USER}"
+  - tap: { id: password }
+  - type: "${PASSWORD}"
+  - tap: "Sign in"
+  - assert: { visible: "Home", timeout: 5s }
+  - assert: { visible: { desc: Settings } }
+  - run: subflows/logout.yaml

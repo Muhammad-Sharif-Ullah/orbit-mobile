@@ -1,0 +1,30 @@
+//! Everything the desktop app does that does not need a window: the recorder, interactive
+//! device sessions, and the run view model. Kept GUI-free so it is tested like the engine
+//! (`xtask check-engine-deps` enforces it).
+
+pub mod complete;
+pub mod direct;
+pub mod env;
+pub mod files;
+pub mod latest;
+pub mod lines;
+pub mod look;
+pub mod mark;
+pub mod orbiting;
+pub mod panels;
+pub mod pointer;
+pub mod progress;
+pub mod record;
+pub mod runview;
+pub mod session;
+pub mod setup;
+pub mod status;
+pub mod text;
+pub mod timing;
+pub mod typed;
+pub mod waiting;
+pub mod wayland;
+
+pub use record::{Gesture, Recorded, element_at, record, record_assert, record_text};
+pub use runview::{JobView, RunView, StepView};
+pub use session::{DeviceSources, Snapshot, StepError, run_step, snapshot};

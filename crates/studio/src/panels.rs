@@ -1,0 +1,223 @@
+//! Which panels are open and how big they are, kept between starts.
+
+/// An edge that can be dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// Between the explorer and the editor.
+    Left,
+    /// Between the editor and the live preview.
+    Preview,
+    /// Between the live preview and the properties.
+    Props,
+    /// Above the bottom panel.
+    Bottom,
+}
+
+/// Panel sizes in pixels and what is folded away; the editor takes what is left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Panels {
+    pub left: f32,
+    /// `None`: as wide as the device's picture needs at full height.
+    pub preview: Option<f32>,
+    pub props: f32,
+    pub bottom: f32,
+    pub left_open: bool,
+    pub props_open: bool,
+    pub bottom_open: bool,
+}
+
+/// The editor keeps at least this much.
+const EDITOR_MIN: f32 = 300.;
+const PREVIEW_MIN: f32 = 240.;
+/// The folded sidebar: its icons stay.
+pub const SIDEBAR_FOLDED: f32 = 52.;
+
+impl Default for Panels {
+    fn default() -> Self {
+        Self {
+            left: 236.,
+            preview: None,
+            props: 260.,
+            bottom: 210.,
+            left_open: true,
+            props_open: false,
+            bottom_open: true,
+        }
+    }
+}
+
+impl Panels {
+    pub fn set(&mut self, s: Split, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
+        match s {
+            Split::Left => self.left = v.clamp(160., 520.),
+            Split::Preview => self.preview = Some(v.clamp(PREVIEW_MIN, 1600.)),
+            Split::Props => self.props = v.clamp(200., 520.),
+            Split::Bottom => self.bottom = v.clamp(80., 700.),
+        }
+    }
+
+    /// How wide the sidebar is now.
+    pub fn sidebar(&self) -> f32 {
+        if self.left_open { self.left } else { SIDEBAR_FOLDED }
+    }
+
+    /// The preview's width in a window `window_w` wide, when the device's picture (width over
+    /// height) may be `picture_h` tall and `beside` pixels are needed next to it.
+    pub fn preview_width(&self, window_w: f32, picture_h: f32, aspect: f32, beside: f32) -> f32 {
+        let left = self.sidebar();
+        let props = if self.props_open { self.props } else { 0. };
+        let room = (window_w - left - props - EDITOR_MIN).max(PREVIEW_MIN);
+        self.preview.unwrap_or(picture_h * aspect + beside).clamp(PREVIEW_MIN, room)
+    }
+
+    pub fn to_text(&self) -> String {
+        let preview = self.preview.map_or("auto".to_string(), |p| p.to_string());
+        format!(
+            "left={}\npreview={preview}\nprops={}\nbottom={}\nleft_open={}\nprops_open={}\nbottom_open={}\n",
+            self.left, self.props, self.bottom, self.left_open, self.props_open, self.bottom_open
+        )
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut p = Self::default();
+        // Until December 2026 the file held four numbers: left, preview, properties, bottom.
+        let nums: Vec<f32> = text.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        if let [left, _, props, bottom] = nums[..] {
+            p.set(Split::Left, left);
+            p.set(Split::Props, props);
+            p.set(Split::Bottom, bottom);
+            return p;
+        }
+        for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+            let size = v.parse::<f32>().ok();
+            let open = v.parse::<bool>().ok();
+            match (k, size, open) {
+                ("left", Some(n), _) => p.set(Split::Left, n),
+                ("preview", Some(n), _) => p.set(Split::Preview, n),
+                ("props", Some(n), _) => p.set(Split::Props, n),
+                ("bottom", Some(n), _) => p.set(Split::Bottom, n),
+                ("left_open", _, Some(b)) => p.left_open = b,
+                ("props_open", _, Some(b)) => p.props_open = b,
+                ("bottom_open", _, Some(b)) => p.bottom_open = b,
+                _ => {}
+            }
+        }
+        p
+    }
+}
+
+/// Which columns the device table has room for. What has none moves under the device's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceTable {
+    pub os: bool,
+    pub kind: bool,
+    pub id: bool,
+}
+
+impl DeviceTable {
+    pub const STATUS: f32 = 110.;
+    pub const OS: f32 = 110.;
+    pub const KIND: f32 = 100.;
+    pub const ID: f32 = 220.;
+    pub const ACTIONS: f32 = 194.;
+    pub const GAP: f32 = 12.;
+    /// The padding and border at both sides.
+    const SIDES: f32 = 34.;
+
+    /// For a table `room` wide.
+    pub fn new(room: f32) -> Self {
+        let mut t = Self { os: true, kind: true, id: true };
+        t.id = t.name_width(room) >= 160.;
+        t.kind = t.name_width(room) >= 160.;
+        t.os = t.name_width(room) >= 130.;
+        t
+    }
+
+    /// What is left for the device's name.
+    pub fn name_width(&self, room: f32) -> f32 {
+        let optional = [(self.os, Self::OS), (self.kind, Self::KIND), (self.id, Self::ID)];
+        let taken: f32 = optional.iter().filter(|(on, _)| *on).map(|(_, w)| w + Self::GAP).sum();
+        room - Self::SIDES - Self::STATUS - Self::ACTIONS - 2. * Self::GAP - taken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folded_sidebar_keeps_its_strip() {
+        let p = Panels { left_open: false, ..Panels::default() };
+        assert_eq!(p.sidebar(), 52.);
+        // A picture that wants all the room leaves the strip and the editor alone.
+        assert_eq!(p.preview_width(1000., 4000., 1., 0.), 1000. - 52. - EDITOR_MIN);
+    }
+
+    #[test]
+    fn folded_panels_and_sizes_come_back_after_a_restart() {
+        let mut p = Panels::default();
+        p.set(Split::Left, 300.);
+        p.set(Split::Preview, 700.);
+        p.left_open = false;
+        p.props_open = true;
+        assert_eq!(Panels::from_text(&p.to_text()), p);
+    }
+
+    #[test]
+    fn the_old_file_keeps_its_sizes_but_not_its_small_preview() {
+        let p = Panels::from_text("320 420 280 200");
+        assert_eq!((p.left, p.props, p.bottom), (320., 280., 200.));
+        assert_eq!(p.preview, None);
+        assert!(p.left_open && !p.props_open && p.bottom_open);
+    }
+
+    #[test]
+    fn a_damaged_file_gives_the_defaults() {
+        for text in ["", "left", "left=NaN\npreview=-4x", "1 2 3"] {
+            assert_eq!(Panels::from_text(text), Panels::default(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_preview_fits_the_device_at_full_height() {
+        let p = Panels::default();
+        // An iPad in a 1440 px window: the picture's 500 px plus the tools.
+        assert_eq!(p.preview_width(1440., 750., 2. / 3., 80.), 580.);
+    }
+
+    #[test]
+    fn the_preview_never_squeezes_out_the_editor() {
+        let mut p = Panels::default();
+        let room = |p: &Panels, w: f32| w - p.preview_width(w, 800., 1.5, 80.) - p.left;
+        assert!(room(&p, 1200.) >= 300.);
+        p.set(Split::Preview, 1100.);
+        assert!(room(&p, 1200.) >= 300.);
+        // A folded explorer gives its room away.
+        let with = p.preview_width(1200., 800., 1.5, 80.);
+        p.left_open = false;
+        assert!(p.preview_width(1200., 800., 1.5, 80.) > with);
+        // Even a tiny window leaves something to look at.
+        assert!(p.preview_width(300., 800., 1.5, 80.) >= 240.);
+    }
+}
+
+#[cfg(test)]
+mod device_table {
+    use super::*;
+
+    #[test]
+    fn the_device_table_always_fits_and_names_stay_readable() {
+        // From the smallest window with the sidebar open to a very wide one.
+        for room in 440..2000 {
+            let room = room as f32;
+            let t = DeviceTable::new(room);
+            assert!(t.name_width(room) >= 75., "{room}: names get {} px", t.name_width(room));
+        }
+        assert_eq!(DeviceTable::new(1100.), DeviceTable { os: true, kind: true, id: true });
+        // The window of the report: 760 px with the sidebar folded.
+        assert_eq!(DeviceTable::new(650.), DeviceTable { os: true, kind: false, id: false });
+    }
+}

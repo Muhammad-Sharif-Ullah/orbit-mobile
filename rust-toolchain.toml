@@ -1,0 +1,8 @@
+# Pins the Rust toolchain to the repository instead of to your shell.
+#
+# Flutter analogy: like the `sdk:` constraint in pubspec.yaml, except rustup
+# will actually download and use this exact toolchain automatically.
+[toolchain]
+channel = "1.100.0"
+profile = "default"
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]

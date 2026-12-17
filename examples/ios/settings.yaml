@@ -1,0 +1,17 @@
+# The iOS Settings app on a simulator (read-only: opens pages and goes back).
+#   orbit run examples/ios/settings.yaml -d <simulator UDID or name>
+version: 1
+name: iOS Settings tour
+app: com.apple.Preferences
+tags: [ios]
+steps:
+  - launch
+  - tap: General
+  - assert: { visible: About }
+  - back
+  - assert: { visible: General }
+  - tap: { desc: Search }   # the search field (its label); the "Search" row is a settings page
+  - type: "Wi-Fi"
+  - assert: { visible: { text: { contains: "Wi" } } }
+teardown:
+  - stop

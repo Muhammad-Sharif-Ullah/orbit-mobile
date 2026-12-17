@@ -1,0 +1,22 @@
+[package]
+name = "orbit-ios"
+description = "iOS simulator driver for Orbit (simctl + an XCTest helper over HTTP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+orbit-core.workspace = true
+orbit-driver.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "process", "io-util", "net", "fs"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time", "sync", "process", "io-util", "net", "fs", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

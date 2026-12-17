@@ -1,0 +1,23 @@
+# Buy two lamps in the pretend shop:
+#   orbit run examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml
+version: 1
+name: Buy two lamps
+app: com.example.shop
+env:
+  PASSWORD: open-sesame
+steps:
+  - launch
+  - tap: { id: email }
+  - type: maya@example.com
+  - tap: { id: password }
+  - type: "${PASSWORD}"
+  - tap: "Sign in"
+  - tap: "Arc Lamp"
+  - assert: { visible: "$129.00", timeout: 5s }
+  - tap: "Add to cart"
+  - assert: { visible: { id: cart_count, text: "1" }, timeout: 5s }
+  - tap: { id: cart }
+  - tap: { id: plus }
+  - assert: { visible: { id: total, text: "$258.00" } }
+  - tap: "Check out"
+  - assert: { visible: "Order placed", timeout: 5s }

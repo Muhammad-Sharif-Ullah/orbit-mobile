@@ -1,0 +1,10 @@
+# A fake "login" app for demos and tests: `orbit run --mock examples/mock/login-app/app.yaml ...`
+package: com.example.login
+start: login
+screens:
+  login: login.xml
+  home: { dump: home.xml, volatile: [clock] }
+transitions:
+  # Signing in takes 800 ms (a "network call") and animates for 2 hierarchy reads.
+  - { from: login, tap: login, to: home, delay: 800ms, animate: 2 }
+  - { from: home, tap: logout, to: login }

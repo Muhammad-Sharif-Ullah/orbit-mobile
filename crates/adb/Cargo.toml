@@ -1,0 +1,19 @@
+[package]
+name = "orbit-adb"
+description = "Async adb client for Orbit: timeouts, cancellation, typed errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+orbit-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "time", "sync", "io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process", "time", "sync", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

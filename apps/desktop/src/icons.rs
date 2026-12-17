@@ -1,0 +1,300 @@
+//! Line icons, drawn for Orbit as 24×24 SVG and built into the binary. GPUI draws an SVG as
+//! a mask in the element's text colour, so each icon follows the theme.
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, SharedString, Svg, prelude::*, px, svg};
+
+/// Every icon the window uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Home,
+    Files,
+    Devices,
+    Folder,
+    FolderOpen,
+    File,
+    ChevronRight,
+    ChevronDown,
+    Plus,
+    FolderPlus,
+    Collapse,
+    Refresh,
+    Play,
+    Stop,
+    ArrowUp,
+    ArrowDown,
+    Close,
+    Search,
+    Back,
+    Enter,
+    Keyboard,
+    Inspect,
+    Record,
+    Phone,
+    Check,
+    Project,
+    Copy,
+    PanelLeft,
+    PanelBottom,
+    PanelRight,
+    PopOut,
+    SideBySide,
+    Pin,
+    HideKeyboard,
+    RunFrom,
+    Hand,
+    Minimize,
+    Maximize,
+    Settings,
+    Theme,
+    Window,
+    Drop,
+    Spark,
+    Info,
+    Code,
+    TextSize,
+}
+
+const S: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">"##;
+
+impl Icon {
+    fn name(self) -> &'static str {
+        match self {
+            Icon::Home => "home",
+            Icon::Files => "files",
+            Icon::Devices => "devices",
+            Icon::Folder => "folder",
+            Icon::FolderOpen => "folder-open",
+            Icon::File => "file",
+            Icon::ChevronRight => "chevron-right",
+            Icon::ChevronDown => "chevron-down",
+            Icon::Plus => "plus",
+            Icon::FolderPlus => "folder-plus",
+            Icon::Collapse => "collapse",
+            Icon::Refresh => "refresh",
+            Icon::Play => "play",
+            Icon::Stop => "stop",
+            Icon::ArrowUp => "arrow-up",
+            Icon::ArrowDown => "arrow-down",
+            Icon::Close => "close",
+            Icon::Search => "search",
+            Icon::Back => "back",
+            Icon::Enter => "enter",
+            Icon::Keyboard => "keyboard",
+            Icon::Inspect => "inspect",
+            Icon::Record => "record",
+            Icon::Phone => "phone",
+            Icon::Check => "check",
+            Icon::Project => "project",
+            Icon::Copy => "copy",
+            Icon::PanelLeft => "panel-left",
+            Icon::PanelBottom => "panel-bottom",
+            Icon::PanelRight => "panel-right",
+            Icon::PopOut => "pop-out",
+            Icon::SideBySide => "side-by-side",
+            Icon::Pin => "pin",
+            Icon::HideKeyboard => "hide-keyboard",
+            Icon::RunFrom => "run-from",
+            Icon::Hand => "hand",
+            Icon::Minimize => "minimize",
+            Icon::Maximize => "maximize",
+            Icon::Settings => "settings",
+            Icon::Theme => "theme",
+            Icon::Window => "window",
+            Icon::Drop => "drop",
+            Icon::Spark => "spark",
+            Icon::Info => "info",
+            Icon::Code => "code",
+            Icon::TextSize => "text-size",
+        }
+    }
+
+    /// The shapes inside the `<svg>` element.
+    fn body(self) -> &'static str {
+        match self {
+            Icon::Home => r##"<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9v11h5v-6h4v6h5V9"/>"##,
+            Icon::Files => {
+                r##"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h6"/>"##
+            }
+            Icon::Devices => {
+                r##"<rect x="3" y="4" width="11" height="16" rx="2"/><path d="M8 17h1"/><rect x="16" y="9" width="5" height="11" rx="1.5"/>"##
+            }
+            Icon::Folder => {
+                r##"<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"##
+            }
+            Icon::FolderOpen => {
+                r##"<path d="M3 18V6a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v2"/><path d="M3 18l2.6-7.2A2 2 0 0 1 7.5 9.5H21l-3 8.5a2 2 0 0 1-1.9 1.5H4.5A1.5 1.5 0 0 1 3 18z"/>"##
+            }
+            Icon::File => {
+                r##"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>"##
+            }
+            Icon::ChevronRight => r##"<path d="m9 6 6 6-6 6"/>"##,
+            Icon::ChevronDown => r##"<path d="m6 9 6 6 6-6"/>"##,
+            Icon::Plus => r##"<path d="M12 5v14M5 12h14"/>"##,
+            Icon::FolderPlus => {
+                r##"<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/>"##
+            }
+            Icon::Collapse => r##"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 12h8"/>"##,
+            Icon::Refresh => {
+                r##"<path d="M20 11a8 8 0 0 0-14.9-3.5L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14.9 3.5L20 15"/><path d="M20 20v-5h-5"/>"##
+            }
+            Icon::Play => r##"<path d="M7 4.5v15l12-7.5z" fill="#000"/>"##,
+            Icon::Stop => r##"<rect x="6" y="6" width="12" height="12" rx="1.5" fill="#000"/>"##,
+            Icon::ArrowUp => r##"<path d="M12 19V5M6 11l6-6 6 6"/>"##,
+            Icon::ArrowDown => r##"<path d="M12 5v14M6 13l6 6 6-6"/>"##,
+            Icon::Close => r##"<path d="M6 6l12 12M18 6 6 18"/>"##,
+            Icon::Search => r##"<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>"##,
+            Icon::Back => r##"<path d="M19 12H5M11 6l-6 6 6 6"/>"##,
+            Icon::Enter => r##"<path d="M20 5v7a3 3 0 0 1-3 3H5"/><path d="m9 11-4 4 4 4"/>"##,
+            Icon::Keyboard => {
+                r##"<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>"##
+            }
+            Icon::Inspect => {
+                r##"<circle cx="12" cy="12" r="7"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="1.5" fill="#000"/>"##
+            }
+            Icon::Record => r##"<circle cx="12" cy="12" r="6" fill="#000"/>"##,
+            Icon::Phone => r##"<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>"##,
+            Icon::Check => r##"<path d="m5 12 5 5 9-10"/>"##,
+            Icon::Copy => {
+                r##"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h9a1 1 0 0 1 1 1v1"/>"##
+            }
+            Icon::PanelLeft => r##"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>"##,
+            Icon::PanelBottom => r##"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18"/>"##,
+            Icon::PanelRight => r##"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>"##,
+            Icon::PopOut => {
+                r##"<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>"##
+            }
+            Icon::SideBySide => {
+                r##"<rect x="2" y="5" width="6" height="14" rx="1.5"/><rect x="9" y="5" width="6" height="14" rx="1.5"/><rect x="16" y="5" width="6" height="14" rx="1.5"/>"##
+            }
+            Icon::Pin => r##"<path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/>"##,
+            Icon::HideKeyboard => {
+                r##"<rect x="2" y="4" width="20" height="11" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 11h8M9 19l3 2 3-2"/>"##
+            }
+            Icon::RunFrom => r##"<path d="M5 4v16"/><path d="M10 5v14l10-7z" fill="#000"/>"##,
+            Icon::Hand => {
+                r##"<path d="M9 11V5a2 2 0 0 1 4 0v5l5 1.2a2 2 0 0 1 1.5 2.2L18.6 19a3 3 0 0 1-3 2.5h-3.2a3 3 0 0 1-2.3-1.1L5.5 15a1.8 1.8 0 0 1 2.6-2.4L9 13.4z"/>"##
+            }
+            Icon::Minimize => r##"<path d="M6 12h12"/>"##,
+            Icon::Maximize => r##"<rect x="6" y="6" width="12" height="12" rx="1.5"/>"##,
+            Icon::Settings => {
+                r##"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>"##
+            }
+            Icon::Theme => r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="#000"/>"##,
+            Icon::Window => r##"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/>"##,
+            Icon::Drop => r##"<path d="M12 3s6.5 6.6 6.5 11a6.5 6.5 0 0 1-13 0C5.5 9.6 12 3 12 3z"/>"##,
+            Icon::Spark => {
+                r##"<path d="M11 4l1.8 5.2L18 11l-5.2 1.8L11 18l-1.8-5.2L4 11l5.2-1.8z"/><path d="M19 16v4M17 18h4"/>"##
+            }
+            Icon::Info => r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>"##,
+            Icon::Code => r##"<path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>"##,
+            Icon::TextSize => r##"<path d="M3 18 8 6l5 12M4.800 14h6.400M15 18l3-7 3 7M16 16h4"/>"##,
+            Icon::Project => r##"<path d="M3 7l9-4 9 4-9 4z"/><path d="M3 12l9 4 9-4"/><path d="M3 17l9 4 9-4"/>"##,
+        }
+    }
+
+    const ALL: [Icon; 46] = [
+        Icon::Home,
+        Icon::Files,
+        Icon::Devices,
+        Icon::Folder,
+        Icon::FolderOpen,
+        Icon::File,
+        Icon::ChevronRight,
+        Icon::ChevronDown,
+        Icon::Plus,
+        Icon::FolderPlus,
+        Icon::Collapse,
+        Icon::Refresh,
+        Icon::Play,
+        Icon::Stop,
+        Icon::ArrowUp,
+        Icon::ArrowDown,
+        Icon::Close,
+        Icon::Search,
+        Icon::Back,
+        Icon::Enter,
+        Icon::Keyboard,
+        Icon::Inspect,
+        Icon::Record,
+        Icon::Phone,
+        Icon::Check,
+        Icon::Project,
+        Icon::Copy,
+        Icon::PanelLeft,
+        Icon::PanelBottom,
+        Icon::PanelRight,
+        Icon::PopOut,
+        Icon::SideBySide,
+        Icon::Pin,
+        Icon::HideKeyboard,
+        Icon::RunFrom,
+        Icon::Hand,
+        Icon::Minimize,
+        Icon::Maximize,
+        Icon::Settings,
+        Icon::Theme,
+        Icon::Window,
+        Icon::Drop,
+        Icon::Spark,
+        Icon::Info,
+        Icon::Code,
+        Icon::TextSize,
+    ];
+
+    fn path(self) -> String {
+        format!("icons/{}.svg", self.name())
+    }
+}
+
+/// The icon at `size` pixels, in the muted text colour; recolour it with `.text_color(...)`
+/// on the icon itself: GPUI draws an SVG only in its own colour, never the parent's.
+pub fn icon(i: Icon, size: f32) -> Svg {
+    svg().path(i.path()).size(px(size)).flex_none().text_color(crate::theme::c(crate::theme::MUTED))
+}
+
+/// Serves the icons to GPUI (`Application::with_assets`).
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        let found = Icon::ALL.iter().find(|i| i.path() == path);
+        Ok(found.map(|i| Cow::Owned(format!("{S}{}</svg>", i.body()).into_bytes())))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(Icon::ALL.iter().map(|i| SharedString::from(i.path())).filter(|p| p.starts_with(path)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_is_valid_svg_markup() {
+        for i in Icon::ALL {
+            let bytes = Assets.load(&i.path()).ok().flatten().expect("icon served");
+            let text = String::from_utf8(bytes.into_owned()).expect("utf-8");
+            assert!(text.starts_with("<svg") && text.ends_with("</svg>"), "{i:?}");
+            assert_eq!(text.matches('"').count() % 2, 0, "{i:?} has an unbalanced quote");
+        }
+        assert!(Assets.load("icons/none.svg").ok().flatten().is_none());
+    }
+
+    /// Parsed and drawn by the same library GPUI uses: an icon it cannot read, or one that
+    /// draws nothing, would be invisible in the window.
+    #[test]
+    fn every_icon_draws_something() {
+        use resvg::{tiny_skia, usvg};
+        for i in Icon::ALL {
+            let bytes = Assets.load(&i.path()).ok().flatten().expect("icon served");
+            let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default()).expect("parses");
+            let mut pixmap = tiny_skia::Pixmap::new(24, 24).expect("pixmap");
+            resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+            let inked = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert!(inked > 20, "{i:?} draws only {inked} pixels");
+        }
+    }
+}

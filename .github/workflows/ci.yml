@@ -1,0 +1,161 @@
+# Lint, test on all three OSes, and keep the engine free of GUI/media dependencies.
+# Actions are pinned to commit SHAs (tags verified 2026-12-11).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      # The desktop app needs a GUI toolchain; it is linted and tested in the `desktop` job.
+      - run: cargo clippy --workspace --exclude orbit-desktop --all-targets -- -D warnings
+      - name: Engine has no GUI/media dependencies
+        run: cargo run -p xtask -- check-engine-deps
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Lint on every OS too: Windows-only code (`cfg(windows)`) is only checked there.
+      - run: cargo clippy --workspace --exclude orbit-desktop --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude orbit-desktop
+      - run: cargo test -p orbit-flow --no-default-features
+      - name: Validate example flows
+        run: cargo run -q -p orbit-cli -- validate examples/flows examples/android
+      - name: Run the example suite on simulated devices
+        run: cargo run -q -p orbit-cli -- run examples/flows --mock examples/mock/login-app/app.yaml --mock-devices 2
+
+  # Real Android: an emulator on a Linux runner (KVM). macOS arm64 runners cannot run
+  # emulators (no nested virtualisation).
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release -p orbit-cli
+      # The committed agent jar must be what its sources build to (reproducible build).
+      - name: Check the Android agent jar
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          cargo run -p xtask -- build-agent --check
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run flows on an emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          # bench fails if the agent does not run; its numbers are kept with the report
+          # (shared CI emulators are too noisy to gate on speed; the mock bench test gates scaling).
+          script: |
+            ./target/release/orbit doctor
+            ./target/release/orbit run examples/android --retries 1 --artifacts-dir orbit-artifacts
+            ./target/release/orbit bench --app com.android.settings --reads 20 --compare --json > orbit-artifacts/bench.json
+      - name: Upload reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orbit-android-report
+          path: orbit-artifacts
+          if-no-files-found: ignore
+
+  # iOS simulator. Not gating until it has passed on GitHub's macOS runners: the Xcode
+  # version, runtimes and timings there are unverified. Uses its own simulator, deleted at the end.
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release -p orbit-cli -p orbit-desktop
+      - name: Create and boot a simulator
+        run: |
+          xcodebuild -version
+          read -r TYPE RUNTIME < <(xcrun simctl list -j devicetypes runtimes | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          rt = [r for r in d["runtimes"] if r.get("isAvailable") and r.get("platform") == "iOS"][-1]
+          types = rt.get("supportedDeviceTypes") or d["devicetypes"]
+          ty = [t for t in types if t["name"].startswith("iPhone")][0]  # newest first
+          print(ty["identifier"], rt["identifier"])')
+          UDID=$(xcrun simctl create orbit-ci "$TYPE" "$RUNTIME")
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+      - name: Run the iOS example
+        run: |
+          ./target/release/orbit devices
+          ./target/release/orbit run examples/ios -d "$UDID" --retries 1 --artifacts-dir orbit-artifacts -v
+          ./target/release/orbit bench -d "$UDID" --app com.apple.Preferences --reads 10 --json > orbit-artifacts/bench-ios.json
+      - name: Desktop self-test on the simulator
+        run: ./target/release/orbit-desktop --selftest-ios --device "$UDID"
+      - name: Delete the simulator
+        if: always()
+        run: test -z "${UDID:-}" || xcrun simctl delete "$UDID"
+      - name: Upload reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orbit-ios-report
+          path: orbit-artifacts
+          if-no-files-found: ignore
+
+  # The desktop app on macOS; Linux and Windows are in platforms.yml. `--selftest` opens the real window with a simulated phone, records and runs a
+  # flow through the UI code paths, and fails if anything does not pass.
+  desktop:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy -p orbit-desktop --all-targets -- -D warnings
+      - run: cargo build -p orbit-desktop
+      - name: GUI self-test
+        run: ./target/debug/orbit-desktop --selftest
+
+  size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo run -p xtask -- sizes | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The desktop app on Linux and Windows. The CLI is tested there by `test` above.
+  desktop-other:
+    uses: ./.github/workflows/platforms.yml

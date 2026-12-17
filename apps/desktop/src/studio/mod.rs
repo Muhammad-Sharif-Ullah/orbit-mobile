@@ -1,0 +1,2248 @@
+//! The main window, laid out like an IDE:
+//!
+//! ```text
+//! ┌ title bar: project › flow file · search · folds · device · Run ───────────────────┐
+//! │ pages         │ flow editor (YAML, step times)      │ live preview  │ properties  │
+//! │ project files ├─────────────────────────────────────┤ (full height) │ (element)   │
+//! │ settings      │ Output · Test Steps · Results       │               │             │
+//! └ status line ──────────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! State and device logic live here; each panel is drawn by its own module.
+//!
+//! Threading: the UI thread never talks to a device. Every device call runs on the tokio
+//! runtime (`Studio::rt`) and comes back through `cx.spawn`, so a slow `uiautomator dump`
+//! (about 2 s) never freezes the window. Render and handler times are measured and shown in
+//! the footer (`UiMetrics`).
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Bounds, Context, FocusHandle, Image, ImageFormat, KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point as GPoint, RenderImage, Window, div, prelude::*, px,
+};
+use orbit_core::{Bounds as DBounds, DeviceStatus, FlowStatus, Hierarchy, Point, StepStatus};
+use orbit_driver::Key;
+use orbit_flow::FlowDoc;
+use orbit_scheduler::{DeviceSlot, SchedulerConfig, Strategy, expand, run_all};
+use orbit_studio::direct::Direct;
+use orbit_studio::lines::Picked;
+use orbit_studio::mark::TapMark;
+use orbit_studio::panels::{Panels, Split};
+use orbit_studio::pointer::Pointer;
+use orbit_studio::timing::StepTimes;
+use orbit_studio::waiting::{Activity, Input, Next, Waiting};
+use orbit_studio::{DeviceSources, Gesture, RunView, Snapshot};
+use tokio::runtime::Runtime;
+use tokio_util::sync::CancellationToken;
+
+use crate::theme::{CONTENT, LINE, TEXT, WINDOW, c};
+
+mod appearance;
+mod editor;
+mod explorer;
+mod inspector;
+mod layout;
+mod menu;
+mod own_window;
+mod pages;
+mod panel;
+mod preview;
+pub mod settings;
+mod setup_view;
+mod side_by_side;
+mod sidebar;
+mod toolbar;
+mod waking;
+
+/// A `type` step that grows as keys are pressed on the phone.
+#[derive(Debug, Clone)]
+struct LiveTyping {
+    step: usize,
+    text: String,
+    /// Recorded as `${NAME}` instead of the text.
+    secret: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+enum LiveOp {
+    Type(String),
+    Erase(u32),
+}
+
+/// What fills the window next to the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Overview,
+    /// The open flow and the device.
+    Explorer,
+    Devices,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomTab {
+    Output,
+    Steps,
+    Results,
+}
+
+/// One line of the Output panel.
+#[derive(Debug, Clone)]
+struct LogLine {
+    /// Time since the window opened.
+    at: Duration,
+    text: String,
+    color: crate::theme::Role,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Clicks, drags and keys use the device; nothing is recorded.
+    Interact,
+    /// Hover and click to look at elements.
+    Inspect,
+    /// Clicks and drags become steps that are saved and run on the device.
+    Record,
+}
+
+/// How long the UI thread spends per render and per handler.
+#[derive(Debug, Default, Clone)]
+pub struct UiMetrics {
+    pub renders: u64,
+    pub render_total: Duration,
+    pub render_max: Duration,
+    /// From the start of a render until its frame was handed over: layout and painting too.
+    pub frames: u64,
+    pub frame_total: Duration,
+    pub frame_max: Duration,
+    pub handler_max: Duration,
+    pub handler_max_name: &'static str,
+}
+
+impl UiMetrics {
+    fn handler(&mut self, name: &'static str, took: Duration) {
+        if took > self.handler_max {
+            self.handler_max = took;
+            self.handler_max_name = name;
+        }
+    }
+}
+
+/// Startup options from the command line.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    pub flow: Option<PathBuf>,
+    pub sources: DeviceSources,
+    pub support: orbit_studio::look::Support,
+    pub selftest: bool,
+    /// Self-test on the first Android device instead of a simulated phone (Settings app only).
+    pub selftest_android: bool,
+    /// Self-test on a named iOS simulator (Settings app only).
+    pub selftest_ios: bool,
+    /// Save pictures of the windows here during the self-test.
+    #[cfg(feature = "pictures")]
+    pub pictures: Option<PathBuf>,
+}
+
+pub struct Studio {
+    pub rt: Arc<Runtime>,
+    options: Options,
+    look: orbit_studio::look::Look,
+    /// What the system can show behind the windows.
+    support: orbit_studio::look::Support,
+    devices: Vec<DeviceSlot>,
+    device_problem: Option<String>,
+    selected: Option<usize>,
+    snapshot: Option<Snapshot>,
+    /// The decoded screenshot on screen, and a hash of its PNG bytes.
+    image: Option<(Arc<RenderImage>, u64)>,
+    /// Bumped per screenshot; a decode that finishes after a newer one started is dropped.
+    image_gen: u64,
+    /// The picture being decoded, and the newest one that came meanwhile.
+    decoding: orbit_studio::latest::Latest<(Vec<u8>, ImageFormat)>,
+    /// When each of the recent new frames was shown (for the frame rate in the header).
+    shown_frames: std::collections::VecDeque<Instant>,
+    /// The highest frame rate seen (self-test report).
+    pub peak_fps: usize,
+    /// Hash of the newest frame, and of the frame shown when the tree was last read: the tree
+    /// is read again only when the picture changed.
+    frame_hash: u64,
+    tree_frame_hash: u64,
+    /// Clicks, keys and steps the user made that are not handled yet.
+    waiting: Waiting,
+    /// Steps started by a click, a key or Run Step that have not finished.
+    steps_running: u32,
+    /// A wheel or trackpad scroll over the phone being gathered into one swipe: where it
+    /// started and how far it went (device pixels), and a counter to tell when it stopped.
+    wheel: Option<(Point, f32, f32)>,
+    wheel_gen: u64,
+    snapshot_at: Option<Instant>,
+    busy: u32,
+    /// Where the screen area is in the window (set while painting).
+    screen_area: Rc<Cell<Bounds<Pixels>>>,
+    hover: Option<usize>,
+    picked: Option<usize>,
+    /// The element the last recorded action hit, boxed for a moment.
+    tap_mark: Option<TapMark>,
+    mode: Mode,
+    page: Page,
+    pub sizes: Panels,
+    /// The preview's width when it was last drawn.
+    preview_w: Cell<f32>,
+    /// The device that has no picture yet, and since when.
+    waking: Cell<Option<(orbit_core::DeviceId, Instant)>>,
+    /// The project's own row in the explorer is open.
+    root_open: bool,
+    /// The box for typing on the device shows.
+    type_open: bool,
+    /// The device is shown in a window of its own, which may stay on top.
+    own_window: Option<gpui::AnyWindowHandle>,
+    own_opening: bool,
+    pinned: bool,
+    /// All devices next to each other, and what a run there does.
+    side: side_by_side::Side,
+    /// Where a running flow last touched each device, and that device's screen.
+    pointers: std::collections::HashMap<orbit_core::DeviceId, (Pointer, Option<orbit_core::Size>)>,
+    /// The device whose screen was read last, and its size.
+    last_screen: Option<(orbit_core::DeviceId, orbit_core::Size)>,
+    /// How many touches runs have shown (self-test).
+    pub touches: usize,
+    /// How long each step of the open flow took.
+    pub times: StepTimes,
+    /// What can be typed at the cursor, and which one is picked.
+    suggestions: Option<(orbit_studio::complete::Completion, usize)>,
+    /// Lines picked in the bottom panel.
+    pub picked_rows: Picked,
+    panel_focus: FocusHandle,
+    panel_scroll: gpui::ScrollHandle,
+    /// Output shows its newest line, until the person scrolls up to read.
+    follow_output: Cell<bool>,
+    /// The person scrolled the panel since it was drawn.
+    panel_scrolled: Cell<bool>,
+    drag: Option<layout::Drag>,
+    menu: Option<(menu::Menu, GPoint<Pixels>)>,
+    /// The project tree, the folders folded away, and an item being renamed.
+    tree: Vec<orbit_studio::files::TreeEntry>,
+    collapsed: std::collections::HashSet<PathBuf>,
+    renaming: Option<(PathBuf, String)>,
+    rename_focus: FocusHandle,
+    recent: Vec<PathBuf>,
+    /// Open files, in tab order (the untitled flow is not listed).
+    tabs: Vec<PathBuf>,
+    /// The editor's text, cursor and undo; the flow document follows it.
+    buf: orbit_studio::text::TextBuffer,
+    editor_focus: FocusHandle,
+    editor_scroll: gpui::ScrollHandle,
+    editor_area: Rc<Cell<Bounds<Pixels>>>,
+    char_w: Cell<f32>,
+    /// Where the title bar's last part ends.
+    bar_end: std::rc::Rc<Cell<gpui::Pixels>>,
+    path_w: std::rc::Rc<Cell<gpui::Pixels>>,
+    /// The window is narrow, and whether the sidebar was folded for that.
+    narrow: (bool, bool),
+    /// The pointer is over the project's name, which shows its tools.
+    over_project: bool,
+    text_x: Cell<f32>,
+    selecting: bool,
+    edit_gen: u64,
+    /// Problems in the flow: 0-based line, message, error (or warning).
+    diagnostics: Vec<(usize, String, bool)>,
+    env: Option<Vec<orbit_studio::env::EnvCheck>>,
+    history: Vec<pages::RunRecord>,
+    pub bottom: BottomTab,
+    /// The folder shown in the Test Explorer, its flow files, and the last result per file.
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    file_status: std::collections::HashMap<PathBuf, FlowStatus>,
+    search: String,
+    search_focus: FocusHandle,
+    log: Vec<LogLine>,
+    last_logged: String,
+    opened_at: Instant,
+    press: Option<(Point, Instant)>,
+    pub doc: FlowDoc,
+    untitled: bool,
+    /// Flows under an `examples` folder that recording may change: copies made for recording,
+    /// and flows that were empty when recording began.
+    own_flows: std::collections::HashSet<PathBuf>,
+    dirty: bool,
+    pub step_status: Vec<Option<StepStatus>>,
+    selected_step: Option<usize>,
+    text: String,
+    text_focus: FocusHandle,
+    /// Keys typed while the phone has focus go to the device (Record mode).
+    screen_focus: FocusHandle,
+    /// The window itself: has the keyboard when nothing in it does, so shortcuts always work.
+    window_focus: FocusHandle,
+    /// The `type` step being typed into live, if any.
+    typing: Option<LiveTyping>,
+    /// Text and erases waiting to go to the device, sent one request at a time.
+    live_queue: std::collections::VecDeque<LiveOp>,
+    live_busy: bool,
+    /// The last tapped field looks like a password: typing into it records `${PASSWORD}`.
+    secret_field: bool,
+    /// Values of recorded secrets (`PASSWORD` → what was typed); kept in memory only and given
+    /// to runs from this window. Never written to the flow file.
+    secrets: BTreeMap<String, String>,
+    /// The setup checklists of real devices that are not ready yet.
+    setup: orbit_studio::progress::SetupProgress,
+    pub run: RunView,
+    run_cancel: Option<CancellationToken>,
+    pub run_result: Option<FlowStatus>,
+    pub status: String,
+    pub metrics: UiMetrics,
+    settings: settings::Page,
+}
+
+fn to_step_status(s: FlowStatus) -> StepStatus {
+    match s {
+        FlowStatus::Passed | FlowStatus::Flaky => StepStatus::Passed,
+        FlowStatus::Failed => StepStatus::Failed,
+        FlowStatus::Error => StepStatus::Error,
+        FlowStatus::Skipped => StepStatus::Skipped,
+        FlowStatus::Cancelled => StepStatus::Cancelled,
+    }
+}
+
+impl Studio {
+    pub fn new(rt: Arc<Runtime>, options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (doc, untitled, status) = match &options.flow {
+            Some(p) if p.exists() => match std::fs::read_to_string(p) {
+                Ok(t) => (FlowDoc::new(t, p.clone()), false, format!("opened {}", p.display())),
+                Err(e) => (
+                    FlowDoc::new(FlowDoc::template("Recorded", None), p.clone()),
+                    true,
+                    format!("could not read {}: {e}", p.display()),
+                ),
+            },
+            Some(p) => (
+                FlowDoc::new(FlowDoc::template("Recorded", None), p.clone()),
+                true,
+                format!("new flow {}", p.display()),
+            ),
+            None => {
+                (FlowDoc::new(FlowDoc::template("Recorded", None), "recorded.yaml"), true, "new flow (unsaved)".into())
+            }
+        };
+        let steps = doc.step_count().unwrap_or(0);
+        let text_focus = cx.focus_handle();
+        // The explorer shows the opened flow's folder, or the folder Orbit was started in.
+        let root = options
+            .flow
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        Self::follow_system(window, cx);
+        let look = if options.selftest { Default::default() } else { appearance::load() };
+        let panels = if options.selftest { Panels::default() } else { layout::load() };
+        let mut s = Self {
+            rt,
+            look,
+            support: options.support,
+            options,
+            devices: Vec::new(),
+            device_problem: None,
+            selected: None,
+            snapshot: None,
+            image: None,
+            image_gen: 0,
+            decoding: Default::default(),
+            shown_frames: std::collections::VecDeque::new(),
+            peak_fps: 0,
+            frame_hash: 0,
+            tree_frame_hash: 0,
+            waiting: Waiting::default(),
+            steps_running: 0,
+            wheel: None,
+            wheel_gen: 0,
+            snapshot_at: None,
+            busy: 0,
+            screen_area: Rc::new(Cell::new(Bounds::default())),
+            hover: None,
+            picked: None,
+            tap_mark: None,
+            mode: Mode::Record,
+            page: Page::Explorer,
+            sizes: panels,
+            preview_w: Cell::new(0.),
+            waking: Cell::new(None),
+            root_open: true,
+            type_open: false,
+            own_window: None,
+            own_opening: false,
+            pinned: false,
+            side: side_by_side::Side::default(),
+            pointers: std::collections::HashMap::new(),
+            last_screen: None,
+            touches: 0,
+            times: StepTimes::default(),
+            suggestions: None,
+            picked_rows: Picked::default(),
+            panel_focus: cx.focus_handle(),
+            panel_scroll: gpui::ScrollHandle::new(),
+            follow_output: Cell::new(true),
+            panel_scrolled: Cell::new(false),
+            drag: None,
+            menu: None,
+            tree: Vec::new(),
+            collapsed: std::collections::HashSet::new(),
+            renaming: None,
+            rename_focus: cx.focus_handle(),
+            recent: orbit_studio::files::recent_projects(),
+            tabs: Vec::new(),
+            buf: orbit_studio::text::TextBuffer::default(),
+            editor_focus: cx.focus_handle(),
+            editor_scroll: gpui::ScrollHandle::new(),
+            editor_area: Rc::new(Cell::new(Bounds::default())),
+            char_w: Cell::new(0.),
+            bar_end: std::rc::Rc::default(),
+            path_w: std::rc::Rc::default(),
+            narrow: (false, false),
+            over_project: false,
+            text_x: Cell::new(0.),
+            selecting: false,
+            edit_gen: 0,
+            diagnostics: Vec::new(),
+            env: None,
+            history: Vec::new(),
+            bottom: BottomTab::Output,
+            root,
+            files: Vec::new(),
+            file_status: std::collections::HashMap::new(),
+            search: String::new(),
+            search_focus: cx.focus_handle(),
+            log: Vec::new(),
+            last_logged: String::new(),
+            opened_at: Instant::now(),
+            press: None,
+            doc,
+            untitled,
+            own_flows: std::collections::HashSet::new(),
+            dirty: false,
+            step_status: vec![None; steps],
+            selected_step: None,
+            text: String::new(),
+            text_focus,
+            screen_focus: cx.focus_handle(),
+            window_focus: cx.focus_handle(),
+            typing: None,
+            live_queue: std::collections::VecDeque::new(),
+            live_busy: false,
+            secret_field: false,
+            secrets: BTreeMap::new(),
+            setup: orbit_studio::progress::SetupProgress::default(),
+            run: RunView::default(),
+            run_cancel: None,
+            run_result: None,
+            status,
+            metrics: UiMetrics::default(),
+            settings: settings::Page::new(cx.focus_handle()),
+        };
+        s.buf.reset(&s.doc.text().replace("\r\n", "\n"));
+        s.check_doc();
+        if !s.untitled {
+            s.tabs.push(s.doc.path().to_path_buf());
+        }
+        s.show_look(cx);
+        s.rescan(cx);
+        s.scan_files(cx);
+        s.load_env(cx);
+        s.start_live_loop(cx);
+        s.start_setup_loop(cx);
+        // GPUI gives quit handlers 200 ms: enough to ask each helper to finish (one local HTTP
+        // request); anything slower is still killed with the process (kill_on_drop).
+        cx.on_app_quit(|s, _| {
+            let closing = s.close_devices();
+            async move {
+                let _ = closing.await;
+            }
+        })
+        .detach();
+        s
+    }
+
+    // ---------------------------------------------------------------- devices and screen
+
+    pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        let sources = self.options.sources.clone();
+        let task = self.rt.spawn(async move { orbit_studio::session::list(&sources).await });
+        self.busy += 1;
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = s.busy.saturating_sub(1);
+                match result {
+                    Ok((mut devices, problem)) => {
+                        // Keep the connection to a device that is still there: a fresh one
+                        // would start a second helper next to the first (a real iPad then
+                        // has two fighting over it, and neither shows the screen).
+                        // One that was not ready before gets the fresh connection.
+                        orbit_studio::session::keep_selected(&mut devices, s.device());
+                        for d in &mut devices {
+                            if !d.info.status.is_online() {
+                                s.setup.went_offline(&d.info.id);
+                            } else if let Some(old) =
+                                s.devices.iter().find(|o| o.info.id == d.info.id && o.info.status.is_online())
+                            {
+                                d.driver = Arc::clone(&old.driver);
+                            }
+                        }
+                        let before = s.device().map(|d| d.info.id.clone());
+                        s.devices = devices;
+                        s.watch_side(cx);
+                        s.device_problem = problem;
+                        // The same device, wherever it is in the new list; else a ready one, else
+                        // one that is plugged in, else any (its checklist says what is missing).
+                        let rank = |d: &DeviceSlot| match d.info.status {
+                            DeviceStatus::Online => 0,
+                            DeviceStatus::Offline => 2,
+                            _ => 1,
+                        };
+                        s.selected = before
+                            .as_ref()
+                            .and_then(|id| s.devices.iter().position(|d| d.info.id == *id))
+                            .or_else(|| (0..s.devices.len()).min_by_key(|i| rank(&s.devices[*i])));
+                        let now = s.device().map(|d| d.info.id.clone());
+                        if now != before || s.device().is_some_and(|d| !d.info.status.is_online()) {
+                            s.snapshot = None;
+                            s.drop_image(cx);
+                        }
+                        s.refresh(cx);
+                    }
+                    Err(e) => s.status = format!("device scan failed: {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn device(&self) -> Option<&DeviceSlot> {
+        self.selected.and_then(|i| self.devices.get(i))
+    }
+
+    pub fn select_device(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.selected != Some(i) {
+            self.selected = Some(i);
+            self.waiting.clear();
+            self.snapshot = None;
+            self.drop_image(cx);
+            self.hover = None;
+            self.picked = None;
+            self.refresh(cx);
+        }
+    }
+
+    fn drop_image(&mut self, cx: &mut Context<Self>) {
+        self.tap_mark = None;
+        // Screenshots are cached by the window's asset store; drop each one we replace, or a
+        // long session would keep every frame in memory.
+        self.image_gen += 1; // a picture being decoded is of the old screen
+        self.decoding.clear();
+        if let Some((old, _)) = self.image.take() {
+            cx.drop_image(old, None);
+        }
+    }
+
+    /// Fetch a new screenshot and element tree, unless one is already being fetched.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(driver) = self.device().map(|d| Arc::clone(&d.driver)) else { return };
+        if self.busy > 0 || !self.can_read_screen() {
+            return;
+        }
+        self.busy += 1;
+        self.tree_frame_hash = self.frame_hash;
+        let asked = self.device().map(|d| d.info.id.clone());
+        // During setup the helper may start for minutes (giving up here does not end that):
+        // look again often instead of waiting.
+        let limit = Duration::from_secs(if self.showing_setup() { 5 } else { 30 });
+        let task = self.rt.spawn(orbit_studio::session::tree(driver, limit));
+        cx.spawn(async move |this, cx| {
+            let snap = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = s.busy.saturating_sub(1);
+                // Another device may have been selected meanwhile: this is not its screen.
+                if let (Ok(snap), Some(id)) = (snap, &asked)
+                    && s.device().is_some_and(|d| d.info.id == *id)
+                {
+                    s.setup.screen_read(id, snap.hierarchy.as_ref().err().map(String::as_str));
+                    s.set_snapshot(snap, cx);
+                }
+                s.next_input(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_snapshot(&mut self, snap: Snapshot, cx: &mut Context<Self>) {
+        if let Some(png) = snap.png.clone().filter(|p| p.len() > 100) {
+            let hash = hash_bytes(&png);
+            self.show_frame(png, ImageFormat::Png, hash, cx);
+        }
+        if let Err(e) = &snap.hierarchy {
+            self.status = format!("screen picture only: {e}");
+        }
+        if let (Ok(h), Some(d)) = (&snap.hierarchy, self.device())
+            && h.screen.width > 0
+        {
+            self.last_screen = Some((d.info.id.clone(), h.screen));
+        }
+        self.snapshot = Some(snap);
+        self.waking.set(None);
+        self.snapshot_at = Some(Instant::now());
+        self.hover = None;
+        self.picked = self.picked.filter(|i| self.hierarchy().is_some_and(|h| *i < h.nodes.len()));
+    }
+
+    /// Show a new picture without a blank frame: the old one stays until the new one is
+    /// decoded (off the UI thread); an unchanged picture is not decoded again.
+    fn show_frame(&mut self, bytes: Vec<u8>, format: ImageFormat, hash: u64, cx: &mut Context<Self>) {
+        if self.image.as_ref().is_some_and(|(_, old)| *old == hash) {
+            return;
+        }
+        if let Some((bytes, format)) = self.decoding.offer(hash, (bytes, format)) {
+            self.decode(bytes, format, hash, cx);
+        }
+    }
+
+    fn decode(&mut self, bytes: Vec<u8>, format: ImageFormat, hash: u64, cx: &mut Context<Self>) {
+        let generation = self.image_gen;
+        let svg = cx.svg_renderer();
+        let decode = cx.background_executor().spawn(async move { Image::from_bytes(format, bytes).to_image_data(svg) });
+        cx.spawn(async move |this, cx| {
+            let decoded = decode.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.image_gen != generation {
+                    if let Ok(decoded) = decoded {
+                        cx.drop_image(decoded, None);
+                    }
+                    return;
+                }
+                if let Some((hash, (bytes, format))) = s.decoding.done() {
+                    s.decode(bytes, format, hash, cx);
+                }
+                let Ok(decoded) = decoded else { return };
+                if let Some(mark) = &mut s.tap_mark {
+                    mark.screen_changed();
+                }
+                if let Some((old, _)) = s.image.replace((decoded, hash)) {
+                    cx.drop_image(old, None);
+                }
+                let now = Instant::now();
+                s.shown_frames.push_back(now);
+                while s.shown_frames.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1)) {
+                    s.shown_frames.pop_front();
+                }
+                let recent =
+                    s.shown_frames.iter().filter(|t| now.duration_since(**t) <= Duration::from_millis(300)).count();
+                s.peak_fps = s.peak_fps.max(recent * 10 / 3);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A new live-preview frame arrived: show it; read the tree again when the picture changed.
+    fn take_frame(&mut self, frame: orbit_driver::Frame, cx: &mut Context<Self>) {
+        if frame.bytes.len() <= 100 {
+            return; // simulated phones draw a wireframe instead
+        }
+        let hash = hash_bytes(&frame.bytes);
+        self.frame_hash = hash;
+        let format = match frame.format {
+            orbit_driver::FrameFormat::Png => ImageFormat::Png,
+            orbit_driver::FrameFormat::Jpeg => ImageFormat::Jpeg,
+        };
+        self.show_frame(frame.bytes, format, hash, cx);
+        // The screen changed since the tree was read: outlines must follow it.
+        let tree_age = self.snapshot_at.map_or(Duration::MAX, |t| t.elapsed());
+        if hash != self.tree_frame_hash && tree_age > Duration::from_millis(600) && self.run_cancel.is_none() {
+            self.refresh(cx);
+        }
+    }
+
+    /// Frames per second actually shown over the last second.
+    pub(super) fn fps(&self) -> usize {
+        let now = Instant::now();
+        self.shown_frames.iter().filter(|t| now.duration_since(**t) <= Duration::from_secs(1)).count()
+    }
+
+    fn hierarchy(&self) -> Option<&Hierarchy> {
+        self.snapshot.as_ref().and_then(|s| s.hierarchy.as_ref().ok())
+    }
+
+    /// Pictures as fast as the device gives them: one request at a time, back to back (an iOS
+    /// simulator's request waits for the picture to change; Android answers at once, so those
+    /// are spaced to at most 30 a second, and 4 a second while a run uses the device). The
+    /// tree is read every 5 s even when the picture did not change.
+    fn start_live_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let started = Instant::now();
+                let job = this.update(cx, |s, _| {
+                    let driver = s.device().filter(|_| s.can_read_screen()).map(|d| Arc::clone(&d.driver))?;
+                    let running = s.run_cancel.is_some();
+                    Some((
+                        s.rt.spawn(orbit_studio::session::frame(driver, Duration::from_secs(10))),
+                        s.device().map(|d| d.info.id.clone()),
+                        running,
+                    ))
+                });
+                let Ok(job) = job else { break };
+                let Some((task, device, running)) = job else {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    continue;
+                };
+                let result = task.await;
+                let shown = this.update(cx, |s, cx| {
+                    let Some(id) = device.filter(|id| s.device().is_some_and(|d| d.info.id == *id)) else {
+                        return false;
+                    };
+                    match result {
+                        Ok(Ok((frame, _))) => {
+                            s.setup.screen_read(&id, None);
+                            s.take_frame(frame, cx);
+                            true
+                        }
+                        Ok(Err(e)) => {
+                            s.setup.screen_read(&id, Some(&e));
+                            false
+                        }
+                        Err(_) => false,
+                    }
+                });
+                let Ok(shown) = shown else { break };
+                let gap = if running {
+                    Duration::from_millis(250)
+                } else if shown {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(500)
+                };
+                if let Some(rest) = gap.checked_sub(started.elapsed()) {
+                    cx.background_executor().timer(rest).await;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let alive = this.update(cx, |s, cx| {
+                    let stale = s.snapshot_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+                    if s.run_cancel.is_none() && stale {
+                        s.refresh(cx);
+                    }
+                    s.next_input(cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ---------------------------------------------------------------- geometry
+
+    /// The device's screen size. It comes from the element tree; when that could not be read (a
+    /// slow device), the picture still shows, at its own proportions.
+    fn screen_size(&self) -> Option<(f32, f32)> {
+        let size = self.hierarchy().map(|h| h.screen).filter(|s| s.width > 0).or_else(|| {
+            let (img, _) = self.image.as_ref()?;
+            let sz = img.size(0);
+            let (w, h) = (i32::from(sz.width), i32::from(sz.height));
+            (w > 0 && h > 0).then(|| orbit_core::Size::new(w, h))
+        })?;
+        Some((size.width as f32, size.height as f32))
+    }
+
+    /// Where the device picture goes inside the screen area: (origin, scale).
+    fn fit(&self) -> Option<(GPoint<Pixels>, f32, f32, f32)> {
+        let (dw, dh) = self.screen_size()?;
+        let area = self.screen_area.get();
+        let (aw, ah) = (f32::from(area.size.width) - 24.0, f32::from(area.size.height) - 24.0);
+        if aw <= 0.0 || ah <= 0.0 {
+            return None;
+        }
+        let scale = (aw / dw).min(ah / dh);
+        let (w, hgt) = (dw * scale, dh * scale);
+        let origin = gpui::point(px((aw - w) / 2.0 + 12.0), px((ah - hgt) / 2.0 + 12.0));
+        Some((origin, scale, w, hgt))
+    }
+
+    /// The size of the screen in the units touches are sent in: from the element tree, or from
+    /// the last one this device gave.
+    fn touch_size(&self) -> Option<orbit_core::Size> {
+        let known = || {
+            let (id, size) = self.last_screen.as_ref()?;
+            (self.device()?.info.id == *id).then_some(*size)
+        };
+        self.hierarchy().map(|h| h.screen).filter(|s| s.width > 0).or_else(known)
+    }
+
+    /// Window position → device pixel, if it is on the picture.
+    fn device_point(&self, pos: GPoint<Pixels>) -> Option<Point> {
+        let (origin, scale, w, h) = self.fit()?;
+        let area = self.screen_area.get().origin;
+        let x = f32::from(pos.x) - f32::from(area.x) - f32::from(origin.x);
+        let y = f32::from(pos.y) - f32::from(area.y) - f32::from(origin.y);
+        if x < 0.0 || y < 0.0 || x > w || y > h {
+            return None;
+        }
+        if self.hierarchy().is_none() {
+            // Without the element tree the picture is in image pixels. Using the device by hand
+            // only needs the screen's size, which an earlier read gave.
+            let known = self.touch_size().filter(|_| self.mode == Mode::Interact)?;
+            let (iw, ih) = self.screen_size()?;
+            return orbit_studio::direct::on_screen(x / w, y / h, orbit_core::Size::new(iw as i32, ih as i32), known);
+        }
+        Some(Point::new((x / scale).round() as i32, (y / scale).round() as i32))
+    }
+
+    // ---------------------------------------------------------------- mouse
+
+    fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A click that only brings the window to the front must not tap the phone. During a
+        // self-test, real mouse input is ignored so it cannot change what is recorded.
+        if ev.first_mouse || self.options.selftest {
+            self.press = None;
+            return;
+        }
+        // Keys now go to the phone (see `on_screen_key`).
+        self.screen_focus.focus(window, cx);
+        self.press = self.device_point(ev.position).map(|p| (p, Instant::now()));
+    }
+
+    fn on_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let t = Instant::now();
+        let hover = match (self.device_point(ev.position), self.hierarchy()) {
+            // Using the device: no outlines in the way.
+            _ if self.mode == Mode::Interact => None,
+            (Some(p), Some(h)) => orbit_studio::element_at(h, p),
+            _ => None,
+        };
+        if hover != self.hover {
+            self.hover = hover;
+            cx.notify();
+        }
+        self.metrics.handler("hover", t.elapsed());
+    }
+
+    fn on_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let t = Instant::now();
+        let Some((start, at)) = self.press.take() else { return };
+        let end = self.device_point(ev.position).unwrap_or(start);
+        let held = at.elapsed();
+        let moved = (end.x - start.x).abs() + (end.y - start.y).abs() > 0;
+        let gesture = if moved {
+            Gesture::Swipe {
+                from: start,
+                to: end,
+                duration: held.clamp(Duration::from_millis(100), Duration::from_secs(2)),
+            }
+        } else if held > orbit_studio::record::LONG_PRESS {
+            Gesture::LongPress(start, held)
+        } else {
+            Gesture::Tap(start)
+        };
+        let gesture = self.touch_size().map_or(gesture, |s| gesture.steadied(s));
+        self.gesture(start, gesture, cx);
+        self.metrics.handler("record", t.elapsed());
+    }
+
+    /// A click, long press or drag on the phone, begun at `start`.
+    pub fn gesture(&mut self, start: Point, gesture: Gesture, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Inspect => {
+                self.picked = self.hierarchy().and_then(|h| orbit_studio::element_at(h, start));
+                self.sizes.props_open |= self.picked.is_some();
+                cx.notify();
+            }
+            Mode::Record => self.record_gesture(gesture, cx),
+            Mode::Interact => self.take_input(Input::Direct(Direct::Gesture(gesture)), cx),
+        }
+    }
+
+    /// Scrolling over the phone scrolls the device: the deltas of one scroll are gathered
+    /// and sent as one swipe once the wheel or trackpad stops (and recorded in Record mode).
+    fn on_wheel(&mut self, ev: &gpui::ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.options.selftest {
+            return;
+        }
+        let Some(at) = self.device_point(ev.position) else { return };
+        let Some((_, scale, _, _)) = self.fit() else { return };
+        let d = ev.delta.pixel_delta(px(24.));
+        let (dx, dy) = (f32::from(d.x) / scale, f32::from(d.y) / scale);
+        let (start, sx, sy) = self.wheel.unwrap_or((at, 0., 0.));
+        self.wheel = Some((start, sx + dx, sy + dy));
+        self.wheel_gen += 1;
+        let generation = self.wheel_gen;
+        cx.stop_propagation();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(160)).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.wheel_gen == generation {
+                    s.flush_wheel(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn flush_wheel(&mut self, cx: &mut Context<Self>) {
+        let Some((from, dx, dy)) = self.wheel.take() else { return };
+        let Some(size) = self.touch_size() else { return };
+        let Some((from, to)) = orbit_studio::record::wheel_swipe(from, dx, dy, size) else { return };
+        let duration = Duration::from_millis(250);
+        match self.mode {
+            Mode::Record => self.record_gesture(Gesture::Swipe { from, to, duration }, cx),
+            Mode::Interact | Mode::Inspect => {
+                self.take_input(Input::Direct(Direct::Gesture(Gesture::Swipe { from, to, duration })), cx);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- recording and steps
+
+    pub fn record_gesture(&mut self, g: Gesture, cx: &mut Context<Self>) {
+        self.take_input(Input::Gesture(g), cx);
+    }
+
+    /// Handle an input after everything the user did before it.
+    fn take_input(&mut self, input: Input, cx: &mut Context<Self>) {
+        let by_hand = matches!(input, Input::Direct(_));
+        self.waiting.push(input);
+        self.next_input(cx);
+        if !by_hand && !self.waiting.is_empty() {
+            self.status = format!("waiting for the phone: {} more to do, in order", self.waiting.len());
+        }
+        cx.notify();
+    }
+
+    /// Go on with what the user did, as far as the device is ready for it.
+    fn next_input(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let now = Activity {
+                step: self.steps_running > 0,
+                reading: self.busy > 0,
+                typing: self.live_busy || !self.live_queue.is_empty(),
+                // The picture streams faster than the tree is read: when the screen changed
+                // since, read it again first, so the selector names what the user clicked.
+                stale: self.image.is_some() && self.frame_hash != self.tree_frame_hash,
+            };
+            match self.waiting.next(now) {
+                Next::Wait => return,
+                Next::ReadScreen => self.refresh(cx),
+                Next::Do(Input::Gesture(g)) => self.record_now(g, cx),
+                Next::Do(Input::Key(name, text)) => self.key_now(&name, text, cx),
+                Next::Do(Input::Direct(d)) => self.do_now(d, cx),
+                Next::Do(Input::Step(snippet)) => self.add_and_run_now(&snippet, cx),
+            }
+        }
+    }
+
+    /// Do something by hand on the device. Nothing is added to the flow.
+    fn do_now(&mut self, what: Direct, cx: &mut Context<Self>) {
+        let Some((driver, id)) = self.device().map(|d| (Arc::clone(&d.driver), d.info.id.clone())) else { return };
+        match what {
+            Direct::Type(text) => {
+                self.live_queue.push_back(LiveOp::Type(text));
+                return self.pump_live(cx);
+            }
+            Direct::Erase(n) => {
+                self.live_queue.push_back(LiveOp::Erase(n));
+                return self.pump_live(cx);
+            }
+            Direct::Gesture(g) => {
+                use orbit_core::TouchKind as T;
+                let (kind, at, to, took) = match g {
+                    Gesture::Tap(p) => (T::Tap, p, None, Duration::ZERO),
+                    Gesture::LongPress(p, hold) => (T::LongPress, p, None, hold),
+                    Gesture::Swipe { from, to, duration } => (T::Swipe, from, Some(to), duration),
+                };
+                let size = self.touch_size();
+                self.pointers.insert(id, (Pointer::new(kind, at, to, took, Instant::now()), size));
+            }
+            Direct::Key(_) | Direct::HideKeyboard => {}
+        }
+        self.steps_running += 1;
+        let task = self.rt.spawn(orbit_studio::direct::perform(driver, what, Duration::from_secs(20)));
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.steps_running = s.steps_running.saturating_sub(1);
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => s.status = e,
+                    Err(e) => s.status = format!("the action stopped: {e}; try it again"),
+                }
+                s.next_input(cx);
+                s.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Use the device, and add the step for it when recording.
+    fn step_or_direct(&mut self, snippet: &str, direct: Direct, cx: &mut Context<Self>) {
+        if self.mode == Mode::Record {
+            self.add_and_run(snippet, cx);
+        } else {
+            self.take_input(Input::Direct(direct), cx);
+        }
+    }
+
+    fn hide_keyboard(&mut self, cx: &mut Context<Self>) {
+        self.step_or_direct("hide_keyboard", Direct::HideKeyboard, cx);
+    }
+
+    /// Box the element an action hit, and draw again when the box is due to go.
+    fn mark_tap(&mut self, target: Option<DBounds>, cx: &mut Context<Self>) {
+        self.tap_mark = target.map(|b| TapMark::new(b, Instant::now()));
+        if self.tap_mark.is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for wait in [TapMark::AT_LEAST, TapMark::AT_MOST.saturating_sub(TapMark::AT_LEAST)] {
+                cx.background_executor().timer(wait).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn record_now(&mut self, g: Gesture, cx: &mut Context<Self>) {
+        let Some(h) = self.hierarchy() else {
+            self.status = "cannot record yet: the screen has not been read (wait for it, or press Refresh)".into();
+            cx.notify();
+            return;
+        };
+        let rec = orbit_studio::record(h, g);
+        self.secret_field = match g {
+            Gesture::Tap(p) => orbit_studio::element_at(h, p).and_then(|i| h.nodes.get(i)).is_some_and(looks_secret),
+            _ => false,
+        };
+        self.typing = None;
+        self.mark_tap(rec.target, cx);
+        if let Some(w) = &rec.warning {
+            self.status = format!("warning: {w}");
+        }
+        self.add_and_run_now(&rec.snippet, cx);
+    }
+
+    /// If the flow is still an empty untitled template, give it the app on screen.
+    fn adopt_app(&mut self) {
+        if self.untitled
+            && self.doc.step_count().unwrap_or(1) == 0
+            && let Some(pkg) = self.hierarchy().and_then(|h| h.foreground_package().map(str::to_string))
+            && !self.doc.text().contains("\napp:")
+        {
+            self.doc = FlowDoc::new(FlowDoc::template("Recorded", Some(&pkg)), self.doc.path().to_path_buf());
+        }
+    }
+
+    /// The first action recorded into an example goes to a copy of it, so the example stays as
+    /// it is. Returns false when the copy could not be made (then nothing may be recorded).
+    fn leave_example(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.untitled || !orbit_studio::files::is_example(self.doc.path()) {
+            return true;
+        }
+        // A flow started empty here has nothing to protect, then or later.
+        if self.own_flows.contains(self.doc.path()) || self.doc.step_count().is_ok_and(|n| n == 0) {
+            self.own_flows.insert(self.doc.path().to_path_buf());
+            return true;
+        }
+        let text = self.doc.text();
+        match orbit_studio::files::copy_for_recording(self.doc.path(), &text) {
+            Ok(copy) => {
+                let note = format!("recording into {}: the example stays as it is", copy.display());
+                self.push_log(note, crate::theme::MUTED);
+                self.doc = FlowDoc::new(text, copy.clone());
+                self.own_flows.insert(copy.clone());
+                self.tabs.push(copy);
+                self.dirty = false;
+                self.scan_files(cx);
+                true
+            }
+            Err(e) => {
+                self.status = e;
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn add_and_run(&mut self, snippet: &str, cx: &mut Context<Self>) {
+        self.take_input(Input::Step(snippet.to_string()), cx);
+    }
+
+    fn add_and_run_now(&mut self, snippet: &str, cx: &mut Context<Self>) {
+        if !self.leave_example(cx) {
+            return;
+        }
+        self.adopt_app();
+        // A recording must replay from a known screen. If the first step is not `launch`, start
+        // the app fresh first and drop this gesture: it was aimed at a screen that a replay
+        // would never see.
+        if self.doc.step_count().unwrap_or(1) == 0 && !snippet.trim_start().starts_with("launch") {
+            match self.doc.insert(0, "launch") {
+                Ok(_) => {
+                    // What was done after it was aimed at the old screen, too.
+                    self.waiting.clear();
+                    self.step_status = vec![None];
+                    self.times.reset(1);
+                    self.selected_step = Some(0);
+                    self.dirty = true;
+                    if !self.untitled {
+                        self.save(cx);
+                    }
+                    self.run_step(0, cx);
+                    self.status = "Added step 1 `launch` and restarted the app, so the recording replays from a \
+                                   known screen. Repeat that action on the fresh screen."
+                        .into();
+                }
+                Err(e) => self.status = format!("could not add `launch`: {e}"),
+            }
+            cx.notify();
+            return;
+        }
+        let at = self.selected_step.map_or_else(|| self.doc.step_count().unwrap_or(0), |i| i + 1);
+        match self.doc.insert(at, snippet) {
+            Ok(i) => {
+                self.step_status.insert(i.min(self.step_status.len()), None);
+                self.times.insert(i);
+                self.selected_step = Some(i);
+                self.dirty = true;
+                self.status = format!("added step {}: {}", i + 1, snippet.lines().next().unwrap_or(""));
+                if !self.untitled {
+                    self.save(cx);
+                }
+                self.run_step(i, cx);
+            }
+            Err(e) => self.status = format!("not added: {e}"),
+        }
+        cx.notify();
+    }
+
+    pub fn run_step(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(driver) = self.device().map(|d| Arc::clone(&d.driver)) else {
+            self.status = "no device selected".into();
+            return;
+        };
+        let Ok(snippet) = self.doc.step_text(i) else { return };
+        let text = self.doc.text();
+        let path = self.doc.path().to_path_buf();
+        let cancel = CancellationToken::new();
+        self.busy += 1;
+        self.steps_running += 1;
+        let began = Instant::now();
+        self.times.start(i, began);
+        self.count_up(cx);
+        let secrets = self.secrets.clone();
+        let task =
+            self.rt.spawn(async move { orbit_studio::run_step(driver, &text, &path, &snippet, secrets, cancel).await });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = s.busy.saturating_sub(1);
+                s.steps_running = s.steps_running.saturating_sub(1);
+                let status = match r {
+                    Ok(Ok(res)) => {
+                        let status = to_step_status(res.status);
+                        if let Some(m) = &res.message {
+                            let failed = matches!(status, StepStatus::Failed | StepStatus::Error);
+                            s.status = format!("step {}{}: {m}", i + 1, if failed { " failed" } else { "" });
+                        }
+                        Some(status)
+                    }
+                    Ok(Err(e)) => {
+                        s.status = e.to_string();
+                        Some(StepStatus::Error)
+                    }
+                    Err(e) => {
+                        s.status = format!("step task failed: {e}");
+                        Some(StepStatus::Error)
+                    }
+                };
+                if let Some(slot) = s.step_status.get_mut(i) {
+                    *slot = status;
+                }
+                s.times.finish(i, began.elapsed());
+                s.snapshot_at = None;
+                s.refresh(cx);
+                s.next_input(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_step(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = self.selected_step else { return };
+        match self.doc.remove(i) {
+            Ok(()) => {
+                if i < self.step_status.len() {
+                    self.step_status.remove(i);
+                }
+                self.times.remove(i);
+                let n = self.doc.step_count().unwrap_or(0);
+                self.selected_step = if n == 0 { None } else { Some(i.min(n - 1)) };
+                self.after_edit(cx);
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+    }
+
+    fn move_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(i) = self.selected_step else { return };
+        let n = self.doc.step_count().unwrap_or(0);
+        let j = i.checked_add_signed(delta).filter(|j| *j < n);
+        let Some(j) = j else { return };
+        match self.doc.move_step(i, j) {
+            Ok(()) => {
+                if i < self.step_status.len() && j < self.step_status.len() {
+                    let s = self.step_status.remove(i);
+                    self.step_status.insert(j, s);
+                }
+                self.times.swap(i, j);
+                self.selected_step = Some(j);
+                self.after_edit(cx);
+            }
+            Err(e) => self.status = e.to_string(),
+        }
+    }
+
+    fn after_edit(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        if !self.untitled {
+            self.save(cx);
+        }
+        cx.notify();
+    }
+
+    fn add_key(&mut self, key: Key, cx: &mut Context<Self>) {
+        let snippet = match key {
+            Key::Back => "back".to_string(),
+            Key::Home => "home".to_string(),
+            k => format!("key: {}", k.name()),
+        };
+        self.step_or_direct(&snippet, Direct::Key(key), cx);
+    }
+
+    fn add_typed_text(&mut self, cx: &mut Context<Self>) {
+        if self.text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        let rec = orbit_studio::record_text(&text);
+        self.step_or_direct(&rec.snippet, Direct::Type(text), cx);
+    }
+
+    /// Keys pressed while the phone has focus: sent to the device right away and recorded as
+    /// one `type` step per field.
+    fn on_screen_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        if self.mode == Mode::Interact && k.modifiers.platform && k.key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).filter(|t| !t.is_empty()) {
+                self.take_input(Input::Direct(Direct::Type(text)), cx);
+            }
+            return;
+        }
+        if k.modifiers.platform || k.modifiers.control {
+            return;
+        }
+        self.live_input(&k.key, k.key_char.clone(), cx);
+    }
+
+    /// One key typed on the phone: `key` is the key's name (`enter`, `backspace`, `a`),
+    /// `key_char` the character it produces.
+    pub fn live_input(&mut self, key: &str, key_char: Option<String>, cx: &mut Context<Self>) {
+        if self.device().is_none() {
+            return;
+        }
+        match self.mode {
+            Mode::Record => {}
+            Mode::Inspect => return,
+            Mode::Interact => {
+                if let Some(d) = Direct::from_key(key, key_char.as_deref()) {
+                    self.take_input(Input::Direct(d), cx);
+                }
+                return;
+            }
+        }
+        self.take_input(Input::Key(key.to_string(), key_char), cx);
+    }
+
+    fn key_now(&mut self, key: &str, key_char: Option<String>, cx: &mut Context<Self>) {
+        match key {
+            "enter" => {
+                self.typing = None;
+                self.add_and_run_now(&format!("key: {}", Key::Enter.name()), cx);
+            }
+            "backspace" => {
+                let erased_typed = match &mut self.typing {
+                    Some(t) => t.text.pop().is_some(),
+                    None => false,
+                };
+                self.live_queue.push_back(LiveOp::Erase(1));
+                if erased_typed {
+                    self.update_typing_step();
+                } else {
+                    // Deleting text that was there before: record it as its own step.
+                    self.typing = None;
+                    self.insert_step("erase: 1", cx);
+                }
+                self.pump_live(cx);
+            }
+            "tab" | "escape" | "up" | "down" | "left" | "right" => {}
+            _ => {
+                let Some(ch) = key_char.filter(|c| !c.chars().any(char::is_control)) else { return };
+                if self.typing.is_none() {
+                    let secret = self.secret_field.then_some("PASSWORD");
+                    let snippet = match secret {
+                        Some(name) => format!("type: \"${{{name}}}\""),
+                        None => format!("type: {}", orbit_flow::edit::yaml_scalar(&ch)),
+                    };
+                    let Some(step) = self.insert_step(&snippet, cx) else {
+                        cx.notify();
+                        return;
+                    };
+                    self.typing = Some(LiveTyping { step, text: String::new(), secret });
+                }
+                if let Some(t) = &mut self.typing {
+                    t.text.push_str(&ch);
+                }
+                self.update_typing_step();
+                self.live_queue.push_back(LiveOp::Type(ch));
+                self.pump_live(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Insert a step after the selected one without running it (live typing already did).
+    fn insert_step(&mut self, snippet: &str, cx: &mut Context<Self>) -> Option<usize> {
+        if !self.leave_example(cx) {
+            return None;
+        }
+        self.adopt_app();
+        if self.doc.step_count().unwrap_or(0) == 0 {
+            self.status = "Start the recording with a tap (it adds `launch`), then type into a field.".into();
+            return None;
+        }
+        let at = self.selected_step.map_or_else(|| self.doc.step_count().unwrap_or(0), |i| i + 1);
+        match self.doc.insert(at, snippet) {
+            Ok(i) => {
+                self.step_status.insert(i.min(self.step_status.len()), Some(StepStatus::Passed));
+                self.times.insert(i);
+                self.selected_step = Some(i);
+                self.dirty = true;
+                Some(i)
+            }
+            Err(e) => {
+                self.status = format!("could not add the step: {e}");
+                None
+            }
+        }
+    }
+
+    /// Rewrite the live `type` step with everything typed so far (or keep `${NAME}`).
+    fn update_typing_step(&mut self) {
+        let Some(t) = &self.typing else { return };
+        let snippet = match t.secret {
+            Some(name) => {
+                self.secrets.insert(name.to_string(), t.text.clone());
+                self.status = format!(
+                    "recorded the password as ${{{name}}}: it is not saved in the file. For `orbit run`, set ORBIT_{name}=… or --env {name}=…"
+                );
+                format!("type: \"${{{name}}}\"")
+            }
+            None => format!("type: {}", orbit_flow::edit::yaml_scalar(&t.text)),
+        };
+        if t.text.is_empty() && t.secret.is_none() {
+            // Everything typed was deleted again: drop the step.
+            let step = t.step;
+            if self.doc.remove(step).is_ok() && step < self.step_status.len() {
+                self.step_status.remove(step);
+                self.times.remove(step);
+                self.selected_step = step.checked_sub(1);
+            }
+            self.typing = None;
+            return;
+        }
+        let _ = self.doc.replace(t.step, &snippet);
+        self.dirty = true;
+        if !self.untitled {
+            let _ = std::fs::write(self.doc.path(), self.doc.text());
+            self.dirty = false;
+        }
+    }
+
+    /// Send queued text to the device, one request at a time (keys typed meanwhile are
+    /// batched into the next request).
+    fn pump_live(&mut self, cx: &mut Context<Self>) {
+        if self.live_busy {
+            return;
+        }
+        let Some(first) = self.live_queue.pop_front() else { return };
+        let op = match first {
+            LiveOp::Type(mut text) => {
+                while let Some(LiveOp::Type(more)) = self.live_queue.front() {
+                    text.push_str(more);
+                    self.live_queue.pop_front();
+                }
+                LiveOp::Type(text)
+            }
+            LiveOp::Erase(mut n) => {
+                while let Some(LiveOp::Erase(more)) = self.live_queue.front() {
+                    n += more;
+                    self.live_queue.pop_front();
+                }
+                LiveOp::Erase(n)
+            }
+        };
+        let Some(driver) = self.device().map(|d| Arc::clone(&d.driver)) else {
+            self.live_queue.clear();
+            return;
+        };
+        self.live_busy = true;
+        let task = self.rt.spawn(async move {
+            match op {
+                LiveOp::Type(t) => driver.type_text(&t).await,
+                LiveOp::Erase(n) => driver.erase(n).await,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.live_busy = false;
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => s.status = format!("typing on the device failed: {e}"),
+                    Err(e) => s.status = format!("typing task failed: {e}"),
+                }
+                s.pump_live(cx);
+                s.next_input(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        match k.key.as_str() {
+            "backspace" => {
+                self.text.pop();
+            }
+            "enter" => self.add_typed_text(cx),
+            _ if k.modifiers.platform || k.modifiers.control => return,
+            _ => {
+                if let Some(ch) = &k.key_char {
+                    self.text.push_str(ch);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- files
+
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.untitled {
+            self.save_as(cx);
+            return;
+        }
+        let path = self.doc.path().to_path_buf();
+        match orbit_studio::files::save(&path, &self.doc.text()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.status = format!("saved {}", path.display());
+            }
+            Err(e) => self.status = format!("could not save {}: {e}", path.display()),
+        }
+        cx.notify();
+    }
+
+    fn save_as(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_new_path(&self.root, Some("recorded.yaml"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.doc = FlowDoc::new(s.doc.text(), path);
+                    s.untitled = false;
+                    s.save(cx);
+                    s.scan_files(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open flow".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(dir) = path.parent().filter(|d| !d.starts_with(&s.root)) {
+                        s.root = dir.to_path_buf();
+                        s.scan_files(cx);
+                    }
+                    s.open_path(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Show `path` in the editor (unsaved changes to the current flow are saved first).
+    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.page = Page::Explorer;
+        if self.run_cancel.is_some() || path == self.doc.path() {
+            return;
+        }
+        if self.dirty && !self.untitled {
+            self.save(cx);
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(t) => {
+                self.waiting.clear();
+                self.doc = FlowDoc::new(t, path.clone());
+                self.buf.reset(&self.doc.text().replace("\r\n", "\n"));
+                self.check_doc();
+                if !self.tabs.contains(&path) {
+                    self.tabs.push(path.clone());
+                }
+                self.untitled = false;
+                self.dirty = false;
+                self.typing = None;
+                self.step_status = vec![None; self.doc.step_count().unwrap_or(0)];
+                self.times.reset(self.step_status.len());
+                self.suggestions = None;
+                self.selected_step = None;
+                self.status = format!("opened {}", path.display());
+            }
+            Err(e) => self.status = format!("could not open {}: {e}", path.display()),
+        }
+        cx.notify();
+    }
+
+    /// Start a new, unsaved flow (the recorder fills in the app).
+    pub(super) fn new_untitled(&mut self, cx: &mut Context<Self>) {
+        if self.run_cancel.is_some() {
+            return;
+        }
+        if self.dirty && !self.untitled {
+            self.save(cx);
+        }
+        self.waiting.clear();
+        self.doc = FlowDoc::new(FlowDoc::template("Recorded", None), self.root.join("recorded.yaml"));
+        self.buf.reset(&self.doc.text());
+        self.check_doc();
+        self.untitled = true;
+        self.dirty = false;
+        self.typing = None;
+        self.step_status.clear();
+        self.times.reset(0);
+        self.suggestions = None;
+        self.selected_step = None;
+        self.status = "new flow: switch to Record and click on the phone".into();
+        cx.notify();
+    }
+
+    /// Read the flow files under the explorer's folder (off the UI thread).
+    pub(super) fn scan_files(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let task = self.rt.spawn(async move {
+            (orbit_studio::files::flow_files(&root, 6, 2000), orbit_studio::files::project_tree(&root, 6, 3000))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((files, tree)) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.files = files;
+                    // A project opens with its folders folded, except those around the open flow.
+                    if s.tree.is_empty() {
+                        let open = s.doc.path().to_path_buf();
+                        let dirs = tree.iter().filter(|e| e.is_dir && !open.starts_with(&e.path));
+                        s.collapsed = dirs.map(|e| e.path.clone()).collect();
+                    }
+                    s.tree = tree;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Show another project folder in the explorer.
+    pub(super) fn open_project(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.run_cancel.is_some() {
+            return;
+        }
+        if self.dirty && !self.untitled {
+            self.save(cx);
+        }
+        if let Err(e) = orbit_studio::files::remember_project(&dir) {
+            self.status = format!("could not remember the project: {e}");
+        }
+        self.recent = orbit_studio::files::recent_projects();
+        self.root = dir;
+        self.collapsed.clear();
+        self.tree.clear();
+        self.tabs.retain(|p| p.starts_with(&self.root));
+        self.page = Page::Explorer;
+        self.status = format!("project {}", self.root.display());
+        self.scan_files(cx);
+        cx.notify();
+    }
+
+    /// Pick a project folder.
+    pub(super) fn choose_project(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |s, cx| s.open_project(dir, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// A file or folder went away (moved to the Trash): close what was open from it.
+    pub(super) fn forget_path(&mut self, gone: &Path, cx: &mut Context<Self>) {
+        self.tabs.retain(|p| !p.starts_with(gone));
+        if !self.untitled && self.doc.path().starts_with(gone) {
+            self.dirty = false;
+            match self.tabs.last().cloned() {
+                Some(next) => self.open_path(next, cx),
+                None => self.new_untitled(cx),
+            }
+        }
+    }
+
+    /// A file or folder was renamed: follow it in the tabs and the editor.
+    pub(super) fn moved_path(&mut self, from: &Path, to: &Path) {
+        let fix = |p: &Path| orbit_studio::files::moved(p, from, to);
+        for t in &mut self.tabs {
+            if let Some(n) = fix(t) {
+                *t = n;
+            }
+        }
+        if let Some(n) = fix(self.doc.path()) {
+            self.doc = FlowDoc::new(self.doc.text(), n);
+        }
+        if let Some(st) = self.file_status.remove(from) {
+            self.file_status.insert(to.to_path_buf(), st);
+        }
+    }
+
+    /// Close a tab (None: the untitled flow); its changes are saved first.
+    pub(super) fn close_tab(&mut self, tab: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.run_cancel.is_some() {
+            return;
+        }
+        let current = (!self.untitled).then(|| self.doc.path().to_path_buf());
+        if tab == current && self.dirty && !self.untitled {
+            self.save(cx);
+        }
+        let pos = tab.as_ref().and_then(|t| self.tabs.iter().position(|p| p == t));
+        if let Some(i) = pos {
+            self.tabs.remove(i);
+        }
+        if tab == current {
+            let next = pos.and_then(|i| self.tabs.get(i.saturating_sub(1)).or(self.tabs.first())).cloned();
+            self.dirty = false;
+            match next {
+                Some(p) => {
+                    // open_path returns early for the open file: point the doc elsewhere first.
+                    self.untitled = true;
+                    self.open_path(p, cx);
+                }
+                None => self.new_untitled(cx),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Check the tools on this computer (for the overview), off the UI thread.
+    pub(super) fn load_env(&mut self, cx: &mut Context<Self>) {
+        let task = self.rt.spawn(orbit_studio::env::environment());
+        cx.spawn(async move |this, cx| {
+            if let Ok(checks) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.env = Some(checks);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---------------------------------------------------------------- runs
+
+    /// Run the saved flow on the selected device, or on every online device.
+    pub fn run_flow(&mut self, all: bool, cx: &mut Context<Self>) {
+        if self.side.open {
+            self.run_side(cx);
+            return;
+        }
+        let path = self.doc.path().to_path_buf();
+        if all && self.devices.iter().filter(|d| d.info.status.is_online()).count() > 1 {
+            self.side.split = false;
+            self.side.chosen.clear();
+            self.show_side_by_side(true, cx);
+        }
+        self.start_run(vec![path], all, Strategy::Replicate, 0, cx);
+    }
+
+    /// Run the open flow from step `i` on, on the screen as it is: after a fix, without
+    /// starting over.
+    pub fn run_from(&mut self, i: usize, cx: &mut Context<Self>) {
+        let path = self.doc.path().to_path_buf();
+        self.start_run(vec![path], false, Strategy::Replicate, i, cx);
+    }
+
+    /// Run `paths` on the selected device, or on every online one.
+    fn start_run(
+        &mut self,
+        paths: Vec<PathBuf>,
+        all: bool,
+        strategy: Strategy,
+        start_at: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.run_cancel.is_some() || paths.is_empty() {
+            return;
+        }
+        let uses_open = paths.iter().any(|p| p == self.doc.path());
+        if self.untitled && uses_open {
+            self.status = "save the flow first".into();
+            self.save_as(cx);
+            return;
+        }
+        if self.dirty && uses_open {
+            self.save(cx);
+            if self.dirty {
+                // The status says why. Running now would run the old file.
+                return;
+            }
+        }
+        let slots: Vec<DeviceSlot> = if all {
+            self.devices.iter().filter(|d| d.info.status.is_online()).cloned().collect()
+        } else {
+            if let Some(d) = self.device().filter(|d| !d.info.status.is_online()) {
+                self.status = format!("{} is not ready: finish the steps shown in place of its screen", d.info.name);
+                cx.notify();
+                return;
+            }
+            self.device().cloned().into_iter().collect()
+        };
+        if slots.is_empty() {
+            self.status = "no device to run on".into();
+            return;
+        }
+        let cancel = CancellationToken::new();
+        self.run_cancel = Some(cancel.clone());
+        self.run = RunView::default();
+        self.run_result = None;
+        self.suggestions = None;
+        self.picked_rows.clear();
+        self.pointers.clear();
+        // The editor follows a run of the open flow only. Steps before the start keep what
+        // they showed.
+        let follow = uses_open && paths.len() == 1;
+        let steps = self.doc.step_count().unwrap_or(0);
+        if follow {
+            if start_at == 0 {
+                self.times.reset(steps);
+                self.step_status = vec![None; steps];
+            }
+            for i in start_at..steps {
+                self.times.clear(i);
+                if let Some(slot) = self.step_status.get_mut(i) {
+                    *slot = None;
+                }
+            }
+            if start_at > 0 {
+                self.status = format!("running from step {}", start_at + 1);
+            }
+        }
+        self.count_up(cx);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let secrets = self.secrets.clone();
+        let files = paths.clone();
+        let task = self.rt.spawn(async move {
+            let set = orbit_flow::load(&files);
+            if set.has_errors() {
+                let first = set.diagnostics.iter().find(|d| d.is_error()).map(ToString::to_string).unwrap_or_default();
+                return Err(first);
+            }
+            let items = expand(&set, &set.roots)?;
+            let mut cfg = SchedulerConfig { strategy, ..SchedulerConfig::default() };
+            cfg.run.env = secrets;
+            cfg.run.start_at = start_at;
+            let summary = run_all(slots, items, Arc::new(set), cfg, orbit_runner::EventSink::new(tx), cancel).await;
+            let results: Vec<(PathBuf, FlowStatus)> =
+                summary.outcomes.iter().map(|o| (o.result.path.clone(), o.result.status)).collect();
+            Ok((summary.exit_code(), results))
+        });
+        let selected = self.device().map(|d| d.info.id.clone()).filter(|_| follow);
+        let started = Instant::now();
+        let flow_name = match &paths[..] {
+            [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            many => format!("{} flows", many.len()),
+        };
+        let device_names: Vec<String> = slots_names(&self.devices, all, self.selected);
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let alive = this.update(cx, |s, cx| {
+                    s.run.apply(&ev);
+                    s.log_event(&ev);
+                    s.follow_event(&ev, selected.as_ref());
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.run_cancel = None;
+                s.times.stop();
+                match result {
+                    Ok(Ok((code, results))) => {
+                        let worst = s.run.jobs.iter().filter_map(|j| j.status).max();
+                        s.run_result = worst;
+                        for p in &paths {
+                            let of_file = results.iter().filter(|(r, _)| r == p).map(|(_, st)| *st).max();
+                            if let Some(w) = of_file {
+                                s.file_status.insert(p.clone(), w);
+                            }
+                        }
+                        if let Some(w) = worst {
+                            s.history.push(pages::RunRecord {
+                                flow: flow_name.clone(),
+                                device: device_names.join(", "),
+                                status: w,
+                                took: started.elapsed(),
+                                at: Instant::now(),
+                            });
+                        }
+                        s.status =
+                            if code == 0 { "run passed".into() } else { format!("run failed (exit code {code})") };
+                        // Ready to be fixed and run from here.
+                        let failed = s
+                            .step_status
+                            .iter()
+                            .position(|s| matches!(s, Some(StepStatus::Failed | StepStatus::Error)));
+                        if let Some(i) = failed.filter(|_| follow && !s.dirty) {
+                            s.go_to_step(i, cx);
+                        }
+                    }
+                    Ok(Err(e)) => s.status = format!("flow has errors: {e}"),
+                    Err(e) => s.status = format!("run task failed: {e}"),
+                }
+                s.snapshot_at = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Show what a run does: step results and times next to the open flow when it runs on
+    /// `selected`, and touches on every device's picture.
+    fn follow_event(&mut self, ev: &orbit_core::RunEvent, selected: Option<&orbit_core::DeviceId>) {
+        use orbit_core::RunEvent as E;
+        let step = |path: &str| path.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        match ev {
+            E::StepStarted { device, path, .. } if Some(device) == selected => {
+                if let Some(i) = step(path) {
+                    self.times.start(i, Instant::now());
+                }
+            }
+            E::StepFinished { device, path, status, duration_ms, .. } if Some(device) == selected => {
+                if let Some(i) = step(path) {
+                    self.times.finish(i, Duration::from_millis(*duration_ms));
+                    if let Some(slot) = self.step_status.get_mut(i) {
+                        *slot = Some(*status);
+                    }
+                }
+            }
+            E::Touch { device, kind, at, to, screen, duration_ms, .. } => {
+                let p = Pointer::new(*kind, *at, *to, Duration::from_millis(*duration_ms), Instant::now());
+                self.pointers.insert(device.clone(), (p, *screen));
+                self.touches += 1;
+            }
+            _ => {}
+        }
+    }
+
+    /// Draw again ten times a second while something runs, so that its time counts up.
+    fn count_up(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let going = this.update(cx, |s, cx| {
+                    let going = s.run_cancel.is_some() || s.times.running().is_some();
+                    if going {
+                        cx.notify();
+                    }
+                    going
+                });
+                if !going.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Run progress for the Output panel.
+    fn log_event(&mut self, ev: &orbit_core::RunEvent) {
+        use orbit_core::RunEvent as E;
+        let (text, color) = match ev {
+            E::JobStarted { device, flow, .. } => (format!("▶ {flow} on {device}"), crate::theme::ACCENT),
+            E::StepFinished { device, path, label, status, duration_ms, message, .. } => {
+                let (mark, color) = crate::theme::step_mark(Some(*status));
+                let msg = message.as_deref().map(|m| format!(" — {m}")).unwrap_or_default();
+                (format!("  {mark} {device} · step {path} {label} ({duration_ms} ms){msg}"), color)
+            }
+            E::JobFinished { device, flow, status, duration_ms, message, .. } => {
+                let msg = message.as_deref().map(|m| format!(" — {m}")).unwrap_or_default();
+                (
+                    format!("■ {flow} on {device}: {} in {:.1} s{msg}", status.label(), *duration_ms as f64 / 1000.0),
+                    crate::theme::flow_color(Some(*status)),
+                )
+            }
+            E::Log { device, message, .. } => (format!("  {device}: {message}"), crate::theme::MUTED),
+            E::Artifact { kind, path, .. } => (format!("  saved {kind}: {path}"), crate::theme::FAINT),
+            _ => return,
+        };
+        self.push_log(text, color);
+    }
+
+    fn push_log(&mut self, text: String, color: crate::theme::Role) {
+        const KEEP: usize = 2000;
+        self.log.push(LogLine { at: self.opened_at.elapsed(), text, color });
+        if self.log.len() > KEEP {
+            self.log.drain(..self.log.len() - KEEP);
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(c) = &self.run_cancel {
+            c.cancel();
+            self.status = "stopping: teardown steps still run".into();
+        }
+    }
+
+    /// Keys sent to something that is not on this page would reach nothing: the window takes them.
+    fn keep_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_tests = [&self.editor_focus, &self.panel_focus, &self.screen_focus, &self.text_focus];
+        let gone = window.focused(cx).is_none()
+            || (self.page != Page::Explorer && on_tests.iter().any(|f| f.is_focused(window)))
+            || (self.page != Page::Settings && self.settings.focus.is_focused(window));
+        if gone {
+            self.window_focus.focus(window, cx);
+        }
+    }
+
+    /// Keys that work wherever the focus is.
+    fn on_window_key(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let (k, m) = (ev.keystroke.key.as_str(), ev.keystroke.modifiers);
+        if !(m.platform || m.control) {
+            return;
+        }
+        match k {
+            "b" if m.alt => self.toggle_panel(Split::Props, cx),
+            "b" => self.toggle_panel(Split::Left, cx),
+            "j" => self.toggle_panel(Split::Bottom, cx),
+            "s" => self.save(cx),
+            "," => self.go(Page::Settings, cx),
+            "r" if m.shift => {
+                if let Some(i) = self.selected_step {
+                    self.run_from(i, cx);
+                }
+            }
+            "r" => self.run_flow(false, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    pub fn set_mode(&mut self, m: Mode, cx: &mut Context<Self>) {
+        self.mode = m;
+        self.typing = None;
+        self.waiting.clear();
+        self.hover = None;
+        cx.notify();
+    }
+
+    #[cfg(feature = "pictures")]
+    pub fn pictures(&self) -> Option<PathBuf> {
+        self.options.pictures.clone()
+    }
+
+    /// Hold the preview as if the device had just been started, or let it go on.
+    #[cfg(feature = "pictures")]
+    pub fn hold_waking(&mut self, hold: bool, cx: &mut Context<Self>) {
+        if hold {
+            self.busy += 1;
+            self.snapshot = None;
+            self.snapshot_at = None;
+            self.drop_image(cx);
+        } else {
+            self.busy = self.busy.saturating_sub(1);
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    /// The device and its tree, for the self-test.
+    pub fn ready(&self) -> bool {
+        self.busy == 0 && self.hierarchy().is_some()
+    }
+
+    /// Up to `n` visible texts, for self-test failure messages.
+    pub fn visible_texts(&self, n: usize) -> Vec<String> {
+        let Some(h) = self.hierarchy() else { return vec![format!("(no element tree; status: {})", self.status)] };
+        h.nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| h.is_visible(*i) && !e.text.is_empty())
+            .map(|(_, e)| e.text.clone())
+            .take(n)
+            .collect()
+    }
+
+    pub fn find_text(&self, text: &str) -> Option<Point> {
+        let h = self.hierarchy()?;
+        h.nodes.iter().enumerate().find(|(i, e)| h.is_visible(*i) && e.text == text).map(|(_, e)| e.bounds.center())
+    }
+
+    /// Start a new untitled flow for `app` (self-test).
+    pub fn new_flow(&mut self, app: &str) {
+        self.doc = FlowDoc::new(FlowDoc::template("Recorded", Some(app)), self.doc.path().to_path_buf());
+        self.step_status.clear();
+        self.selected_step = None;
+    }
+
+    pub fn find(&self, id: &str) -> Option<Point> {
+        let h = self.hierarchy()?;
+        h.nodes.iter().enumerate().find(|(i, e)| h.is_visible(*i) && e.short_id() == id).map(|(_, e)| e.bounds.center())
+    }
+
+    /// Select a device by id (self-test). False when it is not listed.
+    pub fn select_by_id(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let at = self.devices.iter().position(|d| d.info.id.as_str() == id);
+        if let Some(i) = at {
+            self.select_device(i, cx);
+        }
+        at.is_some()
+    }
+
+    pub fn set_untitled_path(&mut self, path: PathBuf) {
+        self.doc = FlowDoc::new(self.doc.text(), path);
+        self.untitled = false;
+    }
+
+    /// End every device connection cleanly (iOS helpers, Android agents), all at once. For
+    /// quitting: the helper is told to finish instead of being left to its idle timeout.
+    pub fn close_devices(&mut self) -> tokio::task::JoinHandle<()> {
+        // Without devices the live loops cannot start a helper again while closing.
+        self.selected = None;
+        let drivers: Vec<_> = std::mem::take(&mut self.devices).into_iter().map(|d| d.driver).collect();
+        self.rt.spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for d in drivers {
+                set.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), d.close()).await;
+                });
+            }
+            while set.join_next().await.is_some() {}
+        })
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.run_cancel.is_some()
+            || self.busy > 0
+            || self.live_busy
+            || !self.live_queue.is_empty()
+            || !self.waiting.is_empty()
+    }
+}
+
+/// A field whose text should not be saved: Android marks password fields; Flutter and iOS
+/// apps often only name them.
+/// Names of the devices a run uses.
+fn slots_names(devices: &[DeviceSlot], all: bool, selected: Option<usize>) -> Vec<String> {
+    let name = |d: &DeviceSlot| if d.info.name.is_empty() { d.info.id.to_string() } else { d.info.name.clone() };
+    if all {
+        devices.iter().filter(|d| d.info.status.is_online()).map(name).collect()
+    } else {
+        selected.and_then(|i| devices.get(i)).map(name).into_iter().collect()
+    }
+}
+
+fn looks_secret(e: &orbit_core::Element) -> bool {
+    if e.password {
+        return true;
+    }
+    let words = format!("{} {} {} {}", e.id, e.desc, e.hint, e.text).to_lowercase();
+    ["password", "passcode", "passwort", "contraseña", "mot de passe", "পাসওয়ার্ড"].iter().any(|w| words.contains(w))
+}
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
+impl Render for Studio {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Instant::now();
+        self.fit_sidebar(window);
+        self.keep_keyboard(window, cx);
+        // Every status message also goes to the Output panel, once.
+        if self.status != self.last_logged {
+            self.last_logged = self.status.clone();
+            let problem = orbit_studio::status::is_problem(&self.status);
+            if problem {
+                self.bottom = BottomTab::Output;
+                self.sizes.bottom_open = true;
+            }
+            let color = if problem { crate::theme::FAIL } else { crate::theme::MUTED };
+            self.push_log(self.status.clone(), color);
+        }
+        self.sync_buffer();
+        let main = match self.page {
+            Page::Overview => self.overview(window, cx).into_any_element(),
+            Page::Devices => self.device_manager(window, cx).into_any_element(),
+            Page::Settings => self.settings(window, cx).into_any_element(),
+            Page::Explorer => {
+                let wide = self.side.open;
+                let preview = !wide && self.own_window.is_none();
+                let middle = if wide {
+                    self.side_by_side(window, cx).into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .when(self.own_window.is_some(), |d| d.child(self.own_window_bar(cx)))
+                        .child(self.editor(window, cx))
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(layout::PAD))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(middle)
+                            .when(self.sizes.bottom_open, |d| d.child(self.splitter(Split::Bottom, cx)))
+                            .child(self.bottom_panel(cx)),
+                    )
+                    .when(preview, |d| d.child(self.splitter(Split::Preview, cx)).child(self.preview(window, cx)))
+                    .when(self.sizes.props_open && !wide, |d| {
+                        d.child(self.splitter(Split::Props, cx)).child(self.inspector(cx))
+                    })
+                    .into_any_element()
+            }
+        };
+        let menus = self.menu_layer(cx);
+        let root = div()
+            .id("root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(c(WINDOW))
+            .text_color(c(TEXT))
+            .text_sm()
+            .track_focus(&self.window_focus)
+            .on_key_down(cx.listener(Self::on_window_key))
+            .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|s, _, _, cx| s.end_drag(cx)))
+            .when(self.drag.is_some(), |d| {
+                if self.drag.is_some_and(|d| d.is_vertical()) { d.cursor_col_resize() } else { d.cursor_row_resize() }
+            })
+            .child(self.toolbar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .pr(px(layout::EDGE))
+                    .child(self.sidebar(window, cx))
+                    .map(|d| if self.sizes.left_open { d.child(self.splitter(Split::Left, cx)) } else { d })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(c(LINE))
+                            .bg(c(CONTENT))
+                            .child(main),
+                    ),
+            )
+            .child(self.status_line())
+            .children(menus)
+            .children(crate::window::edges(window));
+        let took = t.elapsed();
+        self.metrics.renders += 1;
+        self.metrics.render_total += took;
+        self.metrics.render_max = self.metrics.render_max.max(took);
+        // Deferred work runs once this frame has been laid out and painted.
+        let this = cx.weak_entity();
+        window.defer(cx, move |_, cx| {
+            let frame = t.elapsed();
+            let _ = this.update(cx, |s, _| {
+                s.metrics.frames += 1;
+                s.metrics.frame_total += frame;
+                s.metrics.frame_max = s.metrics.frame_max.max(frame);
+            });
+        });
+        root
+    }
+}

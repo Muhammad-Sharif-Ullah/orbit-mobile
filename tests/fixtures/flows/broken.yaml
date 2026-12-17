@@ -1,0 +1,6 @@
+app: com.example.login
+steps:
+  - tapp: "Sign in"
+  - key: warp
+  - wait: 3s
+  - run: nowhere.yaml

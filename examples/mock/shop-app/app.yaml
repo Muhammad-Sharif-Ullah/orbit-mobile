@@ -1,0 +1,26 @@
+# A pretend shop with real-looking screens: sign in, pick a lamp, change the amount, order.
+#   cargo run -p orbit-desktop -- --mock examples/mock/shop-app/app.yaml
+# The pictures and dumps are made from source/shop.html by source/build.py.
+package: com.example.shop
+start: login
+screens:
+  login: { dump: login.xml, png: login.png }
+  home: { dump: home.xml, png: home.png }
+  home_1: { dump: home_1.xml, png: home_1.png }
+  lamp: { dump: lamp.xml, png: lamp.png }
+  cart: { dump: cart.xml, png: cart.png }
+  cart_2: { dump: cart_2.xml, png: cart_2.png }
+  done: { dump: done.xml, png: done.png }
+transitions:
+  - { from: login, tap: sign_in, to: home, delay: 600ms }
+  - { from: home, tap: product_lamp, to: lamp }
+  - { from: home_1, tap: product_lamp, to: lamp }
+  - { from: lamp, tap: add_to_cart, to: home_1, delay: 300ms }
+  - { from: lamp, tap: back, to: home }
+  - { from: home_1, tap: cart, to: cart }
+  - { from: cart, tap: plus, to: cart_2 }
+  - { from: cart_2, tap: minus, to: cart }
+  - { from: cart, tap: back, to: home_1 }
+  - { from: cart_2, tap: back, to: home_1 }
+  - { from: cart_2, tap: checkout, to: done, delay: 700ms }
+  - { from: done, tap: continue, to: home }

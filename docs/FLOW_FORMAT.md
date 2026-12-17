@@ -1,0 +1,129 @@
+# Flow format reference (version 1)
+
+A flow is one YAML file. Editors get autocompletion from `schema/flow.v1.json`
+(or `orbit schema > flow.schema.json`). For VS Code with the YAML extension:
+
+```json
+{ "yaml.schemas": { "./schema/flow.v1.json": ["flows/**/*.yaml"] } }
+```
+
+`orbit validate <file|dir>` checks everything below without a device and reports
+`file:line:col` with a fix hint.
+
+## Top level
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `version` | `1` | `1` | Format version. Other values are rejected. |
+| `name` | string | file name | Shown in reports. |
+| `app` | string or `{ android, ios }` | none | Package / bundle id used by `launch`, `stop`, `clear_data`. |
+| `platform` | `android`, `ios`, `any` | `any` | Devices this flow may run on. |
+| `tags` | list | `[]` | Selected with `orbit run --tags`. |
+| `env` | map | `{}` | Default variables; `--env K=V` overrides them. |
+| `data` | CSV path or list of maps | none | Run once per row; columns are `${row.NAME}`. |
+| `needs` | list | `[]` | Resource locks: flows sharing a name never run at the same time. |
+| `timeout` | duration | `10m` | Whole-flow limit. |
+| `defaults` | `{ timeout, retries }` | `10s`, `0` | Per-step defaults. |
+| `setup` / `steps` / `teardown` | step lists | | `teardown` always runs, even after a failure or cancel. |
+
+Durations: `500ms`, `10s`, `1.5s`, `5m`, `1h`, or a bare number of milliseconds.
+
+## Steps
+
+Each list item is a step. A few steps can be written bare (`- launch`); the rest are
+`- name: value`. Any step may also carry:
+
+| Option | Meaning |
+| --- | --- |
+| `timeout` | How long to wait for the step's element (overrides `defaults.timeout`). |
+| `retries` | Retry the step this many times before failing it. |
+| `optional: true` | A failure becomes a warning and the flow continues. |
+| `when: <condition>` | Skip the step unless the condition holds. |
+| `label` | Name shown in reports. |
+
+| Step | Value | Example |
+| --- | --- | --- |
+| `launch` | none, app id, or `{ app, clear, stop, permissions: grant\|deny\|keep, args }` | `- launch: { clear: true }` |
+| `stop`, `clear_data` | none or app id | `- stop` |
+| `tap`, `double_tap` | selector | `- tap: { id: login }` |
+| `long_press` | selector, optionally with `hold` | `- long_press: { text: Item, hold: 2s }` |
+| `type` | text or `{ text, into: selector, clear }` | `- type: "${row.email}"` |
+| `erase` | number of characters (default 50; bare `- erase` clears a field) | `- erase: 10` |
+| `key` | `back home enter tab delete space escape menu app_switch search up down left right volume_up volume_down power` | `- key: enter` |
+| `back`, `home`, `hide_keyboard` | none | `- back` |
+| `swipe` | `up\|down\|left\|right` or `{ direction, from, to, on, duration }` | `- swipe: { from: "50%, 80%", to: "50%, 20%" }` |
+| `scroll_until` | selector or `{ visible, direction, max }` | `- scroll_until: { visible: Settings, max: 5 }` |
+| `wait` | `{ visible: sel }`, `{ gone: sel }`, `settle`, or a duration (warns) | `- wait: { gone: { class: ProgressBar } }` |
+| `assert` | selector, or one of `visible not_visible enabled disabled checked unchecked expr`, or `text: { <selector>, equals\|matches }`; plus `message`, `timeout` | `- assert: { visible: Home, timeout: 5s }` |
+| `if` | condition, with `then:` and optional `else:` lists | see below |
+| `repeat` | `{ times \| while \| until, max, steps }` | `- repeat: { times: 3, steps: [ { swipe: up } ] }` |
+| `for_each` | `{ in: list or expression, as, steps }` | `- for_each: { in: [a, b], as: x, steps: [...] }` |
+| `run` | path or `{ file, env }`, relative to this file | `- run: subflows/logout.yaml` |
+| `set` | map of variables | `- set: { count: "${count + 1}" }` |
+| `script` | rhai source; top-level assignments become variables | `- script: "let total = price * qty;"` |
+| `screenshot` | none or a name | `- screenshot: cart` |
+| `fail`, `log` | text | `- fail: "unexpected screen"` |
+
+```yaml
+- if: { visible: "Welcome" }
+  then:
+    - tap: { id: continue }
+  else:
+    - fail: "login screen missing"
+```
+
+## The pointer on the live preview
+
+While a flow runs in the desktop app, its taps, long presses and swipes are drawn over the live
+screen. Turn that off for one file with a line at the top level (leaving it out means on):
+
+```yaml
+show_touches: false
+```
+
+It changes only what the desktop app draws. The device gets the same touches either way.
+
+## Conditions
+
+A string means "this text or description is visible". A mapping may combine these
+(all must hold): `visible`, `not_visible`, `platform: android|ios`, `env: { K: V }`,
+`expr: "<expression>"`, `all: [...]`, `any: [...]`, `not: <condition>`.
+
+Conditions look at the screen **once**, after it has settled; they do not wait for an element
+to appear. That keeps `if`/`when` fast in the common case where the element is absent. If the
+screen is still loading, wait for the outcome first:
+
+```yaml
+- tap: { id: login }
+- wait: { gone: { id: login } }   # the request finished, one way or the other
+- if: { visible: Home }
+  then: [ { log: signed in } ]
+  else: [ { fail: "sign-in failed" } ]
+```
+
+## Variables and expressions
+
+`${name}` looks up flow variables (`set`, `for_each`, `script`), then the data row, then env.
+Namespaces make it explicit: `${vars.x}`, `${row.email}`, `${env.USER}`. Write `$${` for a
+literal `${`.
+
+Anything that is not a plain name is a [rhai](https://rhai.rs) expression: `${count + 1}`,
+`expr: "platform == \"android\" && count > 2"`. Expressions run in a sandbox: no file system,
+no network, no modules, and a limit of 200,000 operations.
+
+## Selectors
+
+See [SELECTORS.md](SELECTORS.md).
+
+## Sub-flows and discovery
+
+`orbit run <dir>` runs every `*.yaml` under the directory, except files whose name starts
+with `_` and files inside a `subflows/` or `_*/` directory. Those are sub-flows, reached with
+`run:`. A sub-flow sees its caller's variables and row; `run: { env: {...} }` adds more.
+Cycles are reported by `validate`.
+
+## Versioning
+
+`version` is an integer. A future version N will read version N−1 files through a migration,
+and `orbit migrate` will rewrite them. Unknown versions are rejected with a message naming the
+supported one.

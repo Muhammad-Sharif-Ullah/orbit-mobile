@@ -1,0 +1,4 @@
+# Shared logout steps, used through `run:`. Not run on its own (it lives in subflows/).
+steps:
+  - tap: "Log out"
+  - assert: { visible: "Welcome back" }

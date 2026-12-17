@@ -1,0 +1,142 @@
+# The CLI and the desktop app on Linux and Windows, without the costly macOS jobs of ci.yml.
+# By hand: Actions > platforms > Run workflow (once this file is on the default branch), or push
+# to a branch named below. ci.yml calls it for the desktop app.
+# The runners have no GPU: Linux uses Mesa's software Vulkan, Windows its software Direct3D.
+name: platforms
+
+on:
+  push:
+    branches: ["platforms/**"]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platforms-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  cli:
+    if: github.workflow != 'ci'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --workspace --exclude orbit-desktop --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude orbit-desktop --no-fail-fast
+      - run: cargo build --release -p orbit-cli
+      - name: Use the release binary
+        shell: bash
+        run: |
+          ./target/release/orbit --version
+          ./target/release/orbit validate examples/flows examples/android
+          ./target/release/orbit run examples/flows --mock examples/mock/login-app/app.yaml --mock-devices 2
+          ./target/release/orbit run examples/shop --mock examples/mock/shop-app/app.yaml
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan-dev mesa-vulkan-drivers xvfb \
+            openbox picom imagemagick xdotool weston fonts-dejavu-core
+      - run: cargo clippy -p orbit-desktop --all-targets -- -D warnings
+      - run: cargo test -p orbit-desktop
+      - run: cargo build -p orbit-desktop
+      - name: GUI self-test on X11 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p shots/x11
+          cat > x11.sh <<'EOF'
+          openbox & picom --backend xrender & sleep 2
+          (i=0; while sleep 3; do i=$((i+1)); import -window root "$(printf 'shots/x11/%02d.png' $i)"; done) & shots=$!
+          timeout 240 ./target/debug/orbit-desktop --selftest; code=$?
+          kill $shots; exit $code
+          EOF
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash x11.sh
+      # Weston leaves the title bar to the app, as GNOME does.
+      - name: GUI self-test on Wayland (Linux)
+        if: always() && runner.os == 'Linux'
+        run: |
+          mkdir -p shots/wayland
+          cat > wayland.sh <<'EOF'
+          export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
+          weston --backend=x11 --renderer=pixman --width=1600 --height=1000 --socket=orbit-test --idle-time=0 > weston.log 2>&1 &
+          sleep 4
+          (i=0; while sleep 3; do i=$((i+1)); import -window root "$(printf 'shots/wayland/%02d.png' $i)"; done) & shots=$!
+          # Wayland lets an app copy only after real input; the self-test's clicks are its own.
+          (sleep 1; xdotool mousemove 800 500 click 1; for n in $(seq 80); do xdotool key shift; sleep 0.25; done) &
+          WAYLAND_DISPLAY=orbit-test DISPLAY= timeout 240 ./target/debug/orbit-desktop --selftest; code=$?
+          kill $shots
+          # One picture of the shop example after its test has run.
+          WAYLAND_DISPLAY=orbit-test DISPLAY= ./target/debug/orbit-desktop examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml --no-android & app=$!
+          sleep 8; xdotool key ctrl+r; sleep 9; import -window root shots/wayland/shop.png; kill $app
+          tail -20 weston.log; exit $code
+          EOF
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash wayland.sh
+      - name: GUI self-test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots/windows | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $app = Start-Process ./target/debug/orbit-desktop.exe -ArgumentList '--selftest' -PassThru -NoNewWindow -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          $null = $app.Handle
+          for ($i = 1; -not $app.HasExited -and $i -le 80; $i++) {
+            Start-Sleep 3
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try { $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $bmp.Save("$PWD/shots/windows/{0:d2}.png" -f $i) } catch { Write-Host $_ }
+            $g.Dispose(); $bmp.Dispose()
+          }
+          if (-not $app.HasExited) { $app.Kill(); Get-Content out.txt, err.txt; throw "the self-test did not end in 4 minutes" }
+          Get-Content out.txt, err.txt
+          $code = $app.ExitCode
+          # One picture of the shop example after its test has run.
+          foreach ($size in (1920, 1080), (1600, 900), (1280, 1024)) {
+            try { Set-DisplayResolution -Width $size[0] -Height $size[1] -Force } catch { Write-Host $_ }
+            Start-Sleep 2
+            if ([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width -gt 1024) { break }
+          }
+          Get-DisplayResolution
+          New-Item -ItemType Directory -Force "$env:APPDATA/orbit" | Out-Null
+          "material=solid`ntheme=light" | Set-Content "$env:APPDATA/orbit/desktop-look"
+          $shop = Start-Process ./target/debug/orbit-desktop.exe -ArgumentList 'examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml --no-android' -PassThru
+          Start-Sleep 8; [System.Windows.Forms.SendKeys]::SendWait('^r'); Start-Sleep 9
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          try { $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); $bmp.Save("$PWD/shots/windows/shop.png") } catch { Write-Host $_ }
+          if (-not $shop.HasExited) { $shop.Kill() }
+          exit $code
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots-${{ runner.os }}
+          path: shots
+          retention-days: 7
+          if-no-files-found: ignore

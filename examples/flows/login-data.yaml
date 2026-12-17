@@ -1,0 +1,18 @@
+# Data-driven: runs once per row of users.csv.
+name: Login for every user
+app: com.example.login
+tags: [regression]
+data: users.csv
+needs: [backend:accounts]
+steps:
+  - launch: { clear: true }
+  - type: { into: { id: username }, text: "${row.username}" }
+  - type: { into: { class: EditText, below: { text: Password } }, text: "${row.password}" }
+  - tap: { id: login }
+  # Conditions look at the screen once and do not wait, so wait for the login form to go first.
+  - wait: { gone: { id: login } }
+  - if: { visible: "Home" }
+    then:
+      - log: "${row.name} signed in"
+    else:
+      - fail: "sign-in failed for ${row.name}"

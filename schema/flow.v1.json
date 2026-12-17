@@ -1,0 +1,1044 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orbit.invalid/schema/flow.v1.json",
+  "title": "Orbit flow (format version 1)",
+  "description": "A mobile test flow for Orbit. Reference: docs/FLOW_FORMAT.md",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "steps"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "app": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "android": {
+              "type": "string"
+            },
+            "ios": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "platform": {
+      "enum": [
+        "android",
+        "ios",
+        "any"
+      ]
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ],
+        "description": "Text; ${name} inserts a variable, ${expr} an expression"
+      },
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      }
+    },
+    "data": {
+      "oneOf": [
+        {
+          "type": "string",
+          "description": "CSV file, relative to this flow"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      ]
+    },
+    "needs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Resource locks: flows sharing a name never run at the same time"
+    },
+    "timeout": {
+      "$ref": "#/$defs/duration"
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "show_touches": {
+      "type": "boolean",
+      "description": "Show taps and swipes on the live preview while this flow runs (default true)"
+    },
+    "setup": {
+      "$ref": "#/$defs/steps"
+    },
+    "steps": {
+      "$ref": "#/$defs/steps"
+    },
+    "teardown": {
+      "$ref": "#/$defs/steps"
+    }
+  },
+  "$defs": {
+    "duration": {
+      "description": "Duration: 500ms, 10s, 1.5s, 5m, or a number of milliseconds",
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^\\s*\\d+(\\.\\d+)?\\s*(ms|s|sec|m|min|h)?\\s*$"
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        }
+      ]
+    },
+    "textSpec": {
+      "oneOf": [
+        {
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ],
+          "description": "Text; ${name} inserts a variable, ${expr} an expression"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "regex": {
+              "type": "string"
+            },
+            "contains": {
+              "type": "string"
+            },
+            "equals": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "selector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "description": "Exact text or content description"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/textSpec"
+            },
+            "text": {
+              "$ref": "#/$defs/textSpec"
+            },
+            "desc": {
+              "$ref": "#/$defs/textSpec"
+            },
+            "class": {
+              "$ref": "#/$defs/textSpec"
+            },
+            "label": {
+              "$ref": "#/$defs/textSpec"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "checked": {
+              "type": "boolean"
+            },
+            "focused": {
+              "type": "boolean"
+            },
+            "selected": {
+              "type": "boolean"
+            },
+            "clickable": {
+              "type": "boolean"
+            },
+            "below": {
+              "$ref": "#/$defs/selector"
+            },
+            "above": {
+              "$ref": "#/$defs/selector"
+            },
+            "left_of": {
+              "$ref": "#/$defs/selector"
+            },
+            "right_of": {
+              "$ref": "#/$defs/selector"
+            },
+            "inside": {
+              "$ref": "#/$defs/selector"
+            },
+            "contains": {
+              "$ref": "#/$defs/selector"
+            },
+            "point": {
+              "type": "string",
+              "description": "Last resort: \"50%, 82%\""
+            }
+          }
+        }
+      ]
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "visible": {
+              "$ref": "#/$defs/selector"
+            },
+            "not_visible": {
+              "$ref": "#/$defs/selector"
+            },
+            "platform": {
+              "enum": [
+                "android",
+                "ios"
+              ]
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ],
+                "description": "Text; ${name} inserts a variable, ${expr} an expression"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+              }
+            },
+            "expr": {
+              "type": "string"
+            },
+            "all": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/condition"
+              }
+            },
+            "any": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/condition"
+              }
+            },
+            "not": {
+              "$ref": "#/$defs/condition"
+            }
+          }
+        }
+      ]
+    },
+    "steps": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    },
+    "step": {
+      "oneOf": [
+        {
+          "enum": [
+            "launch",
+            "stop",
+            "clear_data",
+            "back",
+            "home",
+            "hide_keyboard",
+            "screenshot"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "launch": {
+              "oneOf": [
+                {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "app": {
+                      "type": "string"
+                    },
+                    "clear": {
+                      "type": "boolean"
+                    },
+                    "stop": {
+                      "type": "boolean"
+                    },
+                    "permissions": {
+                      "enum": [
+                        "grant",
+                        "deny",
+                        "keep"
+                      ]
+                    },
+                    "args": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean"
+                        ],
+                        "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                      },
+                      "propertyNames": {
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "stop": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "clear_data": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tap": {
+              "$ref": "#/$defs/selector"
+            },
+            "double_tap": {
+              "$ref": "#/$defs/selector"
+            },
+            "long_press": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "description": "Exact text or content description"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "properties": {
+                    "id": {
+                      "$ref": "#/$defs/textSpec"
+                    },
+                    "text": {
+                      "$ref": "#/$defs/textSpec"
+                    },
+                    "desc": {
+                      "$ref": "#/$defs/textSpec"
+                    },
+                    "class": {
+                      "$ref": "#/$defs/textSpec"
+                    },
+                    "label": {
+                      "$ref": "#/$defs/textSpec"
+                    },
+                    "index": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "checked": {
+                      "type": "boolean"
+                    },
+                    "focused": {
+                      "type": "boolean"
+                    },
+                    "selected": {
+                      "type": "boolean"
+                    },
+                    "clickable": {
+                      "type": "boolean"
+                    },
+                    "below": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "above": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "left_of": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "right_of": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "inside": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "contains": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "point": {
+                      "type": "string",
+                      "description": "Last resort: \"50%, 82%\""
+                    },
+                    "hold": {
+                      "$ref": "#/$defs/duration"
+                    }
+                  }
+                }
+              ]
+            },
+            "type": {
+              "oneOf": [
+                {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean"
+                  ],
+                  "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "text"
+                  ],
+                  "properties": {
+                    "text": {
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean"
+                      ],
+                      "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                    },
+                    "into": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "clear": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              ]
+            },
+            "erase": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "key": {
+              "enum": [
+                "back",
+                "home",
+                "enter",
+                "tab",
+                "delete",
+                "space",
+                "escape",
+                "menu",
+                "app_switch",
+                "search",
+                "up",
+                "down",
+                "left",
+                "right",
+                "volume_up",
+                "volume_down",
+                "power"
+              ]
+            },
+            "back": {
+              "type": "null"
+            },
+            "home": {
+              "type": "null"
+            },
+            "hide_keyboard": {
+              "type": "null"
+            },
+            "swipe": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "up",
+                    "down",
+                    "left",
+                    "right"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "direction": {
+                      "enum": [
+                        "up",
+                        "down",
+                        "left",
+                        "right"
+                      ]
+                    },
+                    "from": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "to": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "on": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "duration": {
+                      "$ref": "#/$defs/duration"
+                    }
+                  }
+                }
+              ]
+            },
+            "scroll_until": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "visible"
+                  ],
+                  "properties": {
+                    "visible": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "direction": {
+                      "enum": [
+                        "up",
+                        "down",
+                        "left",
+                        "right"
+                      ]
+                    },
+                    "max": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              ]
+            },
+            "wait": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/duration"
+                },
+                {
+                  "const": "settle"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "properties": {
+                    "visible": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "gone": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "settle": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "timeout": {
+                      "$ref": "#/$defs/duration"
+                    }
+                  }
+                }
+              ]
+            },
+            "assert": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "visible": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "not_visible": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "enabled": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "disabled": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "checked": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "unchecked": {
+                      "$ref": "#/$defs/selector"
+                    },
+                    "text": {
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "description": "Exact text or content description"
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "minProperties": 1,
+                          "properties": {
+                            "id": {
+                              "$ref": "#/$defs/textSpec"
+                            },
+                            "text": {
+                              "$ref": "#/$defs/textSpec"
+                            },
+                            "desc": {
+                              "$ref": "#/$defs/textSpec"
+                            },
+                            "class": {
+                              "$ref": "#/$defs/textSpec"
+                            },
+                            "label": {
+                              "$ref": "#/$defs/textSpec"
+                            },
+                            "index": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "enabled": {
+                              "type": "boolean"
+                            },
+                            "checked": {
+                              "type": "boolean"
+                            },
+                            "focused": {
+                              "type": "boolean"
+                            },
+                            "selected": {
+                              "type": "boolean"
+                            },
+                            "clickable": {
+                              "type": "boolean"
+                            },
+                            "below": {
+                              "$ref": "#/$defs/selector"
+                            },
+                            "above": {
+                              "$ref": "#/$defs/selector"
+                            },
+                            "left_of": {
+                              "$ref": "#/$defs/selector"
+                            },
+                            "right_of": {
+                              "$ref": "#/$defs/selector"
+                            },
+                            "inside": {
+                              "$ref": "#/$defs/selector"
+                            },
+                            "contains": {
+                              "$ref": "#/$defs/selector"
+                            },
+                            "point": {
+                              "type": "string",
+                              "description": "Last resort: \"50%, 82%\""
+                            },
+                            "equals": {
+                              "type": [
+                                "string",
+                                "number",
+                                "boolean"
+                              ],
+                              "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                            },
+                            "matches": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "expr": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": [
+                        "string",
+                        "number",
+                        "boolean"
+                      ],
+                      "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                    },
+                    "timeout": {
+                      "$ref": "#/$defs/duration"
+                    }
+                  }
+                }
+              ]
+            },
+            "if": {
+              "$ref": "#/$defs/condition"
+            },
+            "repeat": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "steps"
+              ],
+              "properties": {
+                "times": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean"
+                  ],
+                  "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                },
+                "while": {
+                  "$ref": "#/$defs/condition"
+                },
+                "until": {
+                  "$ref": "#/$defs/condition"
+                },
+                "max": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "steps": {
+                  "$ref": "#/$defs/steps"
+                }
+              }
+            },
+            "for_each": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "in",
+                "steps"
+              ],
+              "properties": {
+                "in": {
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean"
+                        ],
+                        "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                      }
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "as": {
+                  "type": "string"
+                },
+                "steps": {
+                  "$ref": "#/$defs/steps"
+                }
+              }
+            },
+            "run": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "file"
+                  ],
+                  "properties": {
+                    "file": {
+                      "type": "string"
+                    },
+                    "env": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": [
+                          "string",
+                          "number",
+                          "boolean"
+                        ],
+                        "description": "Text; ${name} inserts a variable, ${expr} an expression"
+                      },
+                      "propertyNames": {
+                        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "set": {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ],
+                "description": "Text; ${name} inserts a variable, ${expr} an expression"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+              }
+            },
+            "script": {
+              "type": "string"
+            },
+            "screenshot": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fail": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ],
+              "description": "Text; ${name} inserts a variable, ${expr} an expression"
+            },
+            "log": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ],
+              "description": "Text; ${name} inserts a variable, ${expr} an expression"
+            },
+            "timeout": {
+              "$ref": "#/$defs/duration"
+            },
+            "retries": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "optional": {
+              "type": "boolean"
+            },
+            "when": {
+              "$ref": "#/$defs/condition"
+            },
+            "label": {
+              "type": "string"
+            },
+            "then": {
+              "$ref": "#/$defs/steps"
+            },
+            "else": {
+              "$ref": "#/$defs/steps"
+            }
+          },
+          "oneOf": [
+            {
+              "required": [
+                "launch"
+              ]
+            },
+            {
+              "required": [
+                "stop"
+              ]
+            },
+            {
+              "required": [
+                "clear_data"
+              ]
+            },
+            {
+              "required": [
+                "tap"
+              ]
+            },
+            {
+              "required": [
+                "double_tap"
+              ]
+            },
+            {
+              "required": [
+                "long_press"
+              ]
+            },
+            {
+              "required": [
+                "type"
+              ]
+            },
+            {
+              "required": [
+                "erase"
+              ]
+            },
+            {
+              "required": [
+                "key"
+              ]
+            },
+            {
+              "required": [
+                "back"
+              ]
+            },
+            {
+              "required": [
+                "home"
+              ]
+            },
+            {
+              "required": [
+                "hide_keyboard"
+              ]
+            },
+            {
+              "required": [
+                "swipe"
+              ]
+            },
+            {
+              "required": [
+                "scroll_until"
+              ]
+            },
+            {
+              "required": [
+                "wait"
+              ]
+            },
+            {
+              "required": [
+                "assert"
+              ]
+            },
+            {
+              "required": [
+                "if"
+              ]
+            },
+            {
+              "required": [
+                "repeat"
+              ]
+            },
+            {
+              "required": [
+                "for_each"
+              ]
+            },
+            {
+              "required": [
+                "run"
+              ]
+            },
+            {
+              "required": [
+                "set"
+              ]
+            },
+            {
+              "required": [
+                "script"
+              ]
+            },
+            {
+              "required": [
+                "screenshot"
+              ]
+            },
+            {
+              "required": [
+                "fail"
+              ]
+            },
+            {
+              "required": [
+                "log"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
