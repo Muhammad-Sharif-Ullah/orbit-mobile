@@ -10,7 +10,7 @@ use orbit_core::{
     Bounds, FlowStatus, Hierarchy, PercentPoint, Platform, Point, RunEvent, Size, StepStatus, TouchKind,
     format_duration,
 };
-use orbit_driver::{AlertKind, Driver, DriverError, Key, LaunchOptions};
+use orbit_driver::{AlertKind, Driver, DriverError, Film, Key, LaunchOptions};
 use orbit_flow::ast::{
     AppId, AssertCheck, Condition, Defaults, Direction, ForEachItems, SelectorSpec, Step, StepKind, TextSpec,
 };
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::wait::SettleTracker;
-use crate::{EventSink, FlowResult, Job, Metrics, RunConfig, StepRecord};
+use crate::{EventSink, FlowResult, Job, Metrics, RunConfig, StepRecord, Video};
 
 /// How one step (or block of steps) ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,11 +77,40 @@ pub(crate) struct Exec {
     start: Instant,
     deadline: Instant,
     settle: SettleTracker,
+    /// When the latest action ended.
+    acted: Option<Instant>,
+    /// When the screen was last read and found still, with nothing done since.
+    still: Option<Instant>,
+    /// The latest read showed a permission dialog.
+    dialog_open: bool,
     keyboard_maybe_open: bool,
     screen: Option<Size>,
     apps: Vec<AppId>,
     shots: u32,
+    film: Option<Filming>,
+    /// The app being measured; the sampler follows it when a step launches another.
+    perf_app: Option<tokio::sync::watch::Sender<Option<String>>>,
+    perf: Option<crate::perf::PerfSummary>,
 }
+
+/// A video being recorded.
+struct Filming {
+    film: Box<dyn Film>,
+    name: String,
+    /// The whole flow, not a part it asked for.
+    whole: bool,
+    /// Only worth keeping if the flow fails.
+    if_failed: bool,
+}
+
+/// Copying a long video from a device takes time, but not forever.
+const SAVE_VIDEO: Duration = Duration::from_secs(300);
+/// How often performance is read, and how long one reading may take.
+const PERF_EVERY: Duration = Duration::from_secs(1);
+const PERF_READ: Duration = Duration::from_secs(5);
+/// A screen confirmed still this short a time ago is not read again for the next step: a step
+/// that confirms it itself touches it just as soon after its last read.
+const STILL_FOR: Duration = Duration::from_millis(100);
 
 impl Exec {
     pub(crate) fn new(
@@ -122,10 +151,16 @@ impl Exec {
             start: now,
             deadline,
             settle: SettleTracker::default(),
+            acted: None,
+            still: None,
+            dialog_open: false,
             keyboard_maybe_open: false,
             screen: None,
             apps,
             shots: 0,
+            film: None,
+            perf_app: None,
+            perf: None,
         }
     }
 
@@ -152,6 +187,18 @@ impl Exec {
                 self.scope.env.insert(name.to_string(), v);
             }
         }
+        // A `.env` file near the flow: under `--env` and `ORBIT_*`, over the flow's own env.
+        if let Some(file) = crate::dotenv::find(&flow.path) {
+            match std::fs::read_to_string(&file) {
+                Ok(text) => {
+                    for (k, v) in crate::dotenv::parse(&text) {
+                        self.scope.env.entry(k).or_insert(v);
+                    }
+                    self.log(format!("values from {}", file.display()));
+                }
+                Err(e) => self.log(format!("could not read {}: {e}; check its permissions", file.display())),
+            }
+        }
         // Flow env: defaults that `--env` overrides.
         for (k, t) in &flow.env {
             if !self.scope.env.contains_key(k) {
@@ -164,6 +211,16 @@ impl Exec {
             }
         }
 
+        if self.cfg.video != Video::Off {
+            let if_failed = self.cfg.video == Video::Failed;
+            // A test is worth more than its video: go on without.
+            match self.start_film("video".into(), true, if_failed).await {
+                Ok(()) | Err(Outcome::Cancelled) => {}
+                Err(e) => self.log(format!("no video of this flow: {}", e.message().unwrap_or_default())),
+            }
+        }
+
+        let sampler = self.cfg.perf.then(|| self.start_sampler());
         let start = self.cfg.start_at;
         let mut outcome = if start == 0 { self.exec_steps(&flow.setup, "setup", 0).await } else { Outcome::Pass };
         for (i, step) in flow.steps.iter().enumerate() {
@@ -193,7 +250,131 @@ impl Exec {
                 };
             }
         }
+        if self.film.as_ref().is_some_and(|f| f.if_failed) && outcome == Outcome::Pass {
+            self.film = None;
+        }
+        if let Err(e) = self.save_film().await {
+            self.log(e);
+        }
+        if let Some((stop, task)) = sampler {
+            stop.cancel();
+            if let Ok((samples, missing)) = task.await {
+                self.perf = Some(crate::perf::PerfSummary::new(samples, &self.records, missing));
+            }
+        }
         self.finish(outcome)
+    }
+
+    /// Reads the app about once a second until stopped. A reading that fails is skipped: the app
+    /// may be starting, or in the background.
+    #[allow(clippy::type_complexity)]
+    fn start_sampler(
+        &mut self,
+    ) -> (CancellationToken, tokio::task::JoinHandle<(Vec<crate::perf::Sample>, Vec<String>)>) {
+        let (tx, mut app) = tokio::sync::watch::channel(self.current_app().ok());
+        self.perf_app = Some(tx);
+        let stop = self.cancel.child_token();
+        let (driver, events, start, job) = (Arc::clone(&self.driver), self.events.clone(), self.start, self.job.id);
+        let device = self.device();
+        let token = stop.clone();
+        let task = tokio::spawn(async move {
+            let mut sampler = crate::perf::Sampler::default();
+            let (mut samples, mut missing) = (Vec::new(), Vec::<String>::new());
+            let mut tick = tokio::time::interval(PERF_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut measured = None;
+            loop {
+                // When stopped, one more reading covers the last step.
+                let stopping = tokio::select! {
+                    _ = token.cancelled() => true,
+                    _ = tick.tick() => false,
+                };
+                let id = app.borrow_and_update().clone();
+                if let Some(id) = id {
+                    if measured.as_ref() != Some(&id) {
+                        // Another app: its counters start from zero.
+                        sampler = crate::perf::Sampler::default();
+                        measured = Some(id.clone());
+                    }
+                    match tokio::time::timeout(PERF_READ, driver.app_stats(&id)).await {
+                        Ok(Ok(stats)) => {
+                            for m in &stats.missing {
+                                if !missing.contains(m) {
+                                    missing.push(m.clone());
+                                }
+                            }
+                            if let Some(s) = sampler.add(start.elapsed(), stats) {
+                                events.send(RunEvent::PerfSample {
+                                    job,
+                                    device: device.clone(),
+                                    at_ms: s.at_ms,
+                                    cpu: s.cpu,
+                                    memory: s.memory,
+                                    rx: s.rx,
+                                    tx: s.tx,
+                                    frames: s.frames,
+                                    janky: s.janky,
+                                });
+                                samples.push(s);
+                            }
+                        }
+                        Ok(Err(DriverError::Unsupported { detail, .. })) => {
+                            missing.push(format!("performance: {detail}"));
+                            break;
+                        }
+                        // Not running yet, or gone for a moment: try again next time.
+                        Ok(Err(_)) | Err(_) => {}
+                    }
+                }
+                if stopping {
+                    break;
+                }
+            }
+            (samples, missing)
+        });
+        (stop, task)
+    }
+
+    async fn start_film(&mut self, name: String, whole: bool, if_failed: bool) -> R<()> {
+        let d = Arc::clone(&self.driver);
+        let film = self.guard(d.film()).await?;
+        self.film = Some(Filming { film, name, whole, if_failed });
+        Ok(())
+    }
+
+    /// Stop filming, if it does, and keep the video.
+    async fn save_film(&mut self) -> std::result::Result<(), String> {
+        let Some(Filming { film, name, .. }) = self.film.take() else { return Ok(()) };
+        self.shots += 1;
+        let dir = self.artifacts_dir();
+        let cannot = |e: String| format!("the video could not be saved: {e}");
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| cannot(format!("{}: {e}", dir.display())))?;
+        // A retry writes to the same folder.
+        let again = if self.job.attempt > 1 { format!("-attempt{}", self.job.attempt) } else { String::new() };
+        let file = dir.join(format!("{:02}-{}{again}.mp4", self.shots, sanitize(&name)));
+        let files = match tokio::time::timeout(SAVE_VIDEO, film.save(&file)).await {
+            Ok(r) => r.map_err(|e| cannot(e.to_string()))?,
+            Err(_) => return Err(cannot("the device took too long; film a shorter part".into())),
+        };
+        for path in files {
+            self.add_artifact("video", path);
+        }
+        Ok(())
+    }
+
+    fn artifacts_dir(&self) -> PathBuf {
+        let job = format!("{}-{}", self.job.id, sanitize(&self.job.flow.name));
+        self.cfg.artifacts_dir.join(self.device().file_safe()).join(job)
+    }
+
+    fn add_artifact(&mut self, kind: &str, path: PathBuf) {
+        self.events.send(RunEvent::Artifact {
+            job: self.job.id,
+            device: self.device(),
+            kind: kind.into(),
+            path: path.display().to_string(),
+        });
+        self.artifacts.push(path);
     }
 
     fn finish(self, outcome: Outcome) -> FlowResult {
@@ -216,6 +397,7 @@ impl Exec {
             steps: self.records,
             metrics: self.metrics,
             artifacts: self.artifacts,
+            perf: self.perf,
         };
         self.events.send(RunEvent::JobFinished {
             job: result.job,
@@ -280,6 +462,8 @@ impl Exec {
         self.metrics.action_time += t0.elapsed();
         // The screen is expected to change after an action.
         self.settle.reset();
+        self.still = None;
+        self.acted = Some(Instant::now());
         r
     }
 
@@ -303,13 +487,24 @@ impl Exec {
         timeout: Duration,
         mut check: impl FnMut(&Hierarchy) -> Option<T>,
     ) -> R<std::result::Result<(T, Hierarchy), Hierarchy>> {
+        // The step before may have just confirmed this very screen. What is not on it may still
+        // come, so only a hit counts.
+        if self.still.is_some_and(|t| t.elapsed() < STILL_FOR)
+            && let Some(h) = self.settle.last()
+            && let Some(t) = check(h)
+        {
+            return Ok(Ok((t, h.clone())));
+        }
+        self.still = None;
         let started = Instant::now();
         let deadline = started + timeout;
         let mut interval = self.cfg.settle.poll_min;
         let mut first_hit: Option<Instant> = None;
         loop {
             let h = self.hierarchy().await?;
-            if let Some(alert) = self.driver.detect_alert(&h) {
+            let alert = self.driver.detect_alert(&h);
+            self.dialog_open = matches!(&alert, Some(a) if a.kind == AlertKind::Permission);
+            if let Some(alert) = alert {
                 match alert.kind {
                     AlertKind::Crash => return Err(Outcome::Fail(format!("the app crashed: {}", alert.text))),
                     AlertKind::Anr => {
@@ -320,9 +515,12 @@ impl Exec {
             }
             // Asked after each read: a driver can change how it reads (the Android agent starts
             // on the first read, or falls back to uiautomator).
-            let settled = self.settle.observe(&h) || self.driver.hierarchy_is_settled();
+            let same = self.settle.observe(&h);
+            let handled = self.settle.reacted() || self.acted.is_none_or(|t| t.elapsed() >= self.cfg.settle.quiet);
+            let settled = (same && handled) || self.driver.hierarchy_is_settled();
             if let Some(t) = check(&h) {
                 if settled {
+                    self.still = Some(Instant::now());
                     return Ok(Ok((t, h)));
                 }
                 let hit = *first_hit.get_or_insert_with(Instant::now);
@@ -384,6 +582,24 @@ impl Exec {
         Outcome::Fail(msg)
     }
 
+    /// [`Self::locate`] for a touch. A system dialog slides in: the place read on its way is not
+    /// where the button ends, so let it arrive and look again.
+    async fn locate_to_touch(&mut self, spec: &SelectorSpec, timeout: Duration) -> R<(Point, Option<Bounds>)> {
+        let found = self.locate(spec, timeout).await?;
+        if !self.dialog_open {
+            return Ok(found);
+        }
+        let d = Arc::clone(&self.driver);
+        if !self.guard(d.finish_window_animations()).await? {
+            return Ok(found);
+        }
+        // The first read after it may still be an old one: ask for a fresh still screen.
+        self.settle.reset();
+        self.still = None;
+        self.acted = Some(Instant::now());
+        self.locate(spec, timeout).await
+    }
+
     /// Wait for an element and return the point to touch.
     async fn locate(&mut self, spec: &SelectorSpec, timeout: Duration) -> R<(Point, Option<Bounds>)> {
         let sel = self.resolve(spec)?;
@@ -392,14 +608,16 @@ impl Exec {
             return Ok((p.to_pixels(size), None));
         }
         for attempt in 0..2 {
-            let found = self.poll(timeout, |h| sel.find(h).and_then(|i| h.nodes.get(i).map(|e| e.bounds))).await?;
-            let (bounds, h) = match found {
+            let found = self
+                .poll(timeout, |h| sel.find(h).and_then(|i| h.nodes.get(i).map(|e| (e.bounds, e.class.clone()))))
+                .await?;
+            let ((bounds, class), h) = match found {
                 Ok(ok) => ok,
                 Err(last) => return Err(self.not_found(&sel, &last, timeout)),
             };
             let screen = Bounds::new(0, 0, h.screen.width, h.screen.height);
             let visible = bounds.intersect(&screen);
-            let target = if visible.is_empty() { bounds.center() } else { visible.center() };
+            let target = touch_point(if visible.is_empty() { bounds } else { visible }, &class);
             // After typing, the keyboard may cover the target. iOS has the keyboard in the tree,
             // so we know; on Android it is another window, so anything in the lower part of
             // the screen counts as covered while a keyboard is up.
@@ -471,6 +689,17 @@ impl Exec {
             return Outcome::Cancelled;
         }
         let label = step.opts.label.clone().unwrap_or_else(|| describe(&step.kind));
+        if let Some(tx) = &self.perf_app {
+            let app = self.current_app().ok();
+            tx.send_if_modified(|now| {
+                if *now != app {
+                    *now = app;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         let started = self.start.elapsed();
         let t0 = Instant::now();
         self.events.send(RunEvent::StepStarted {
@@ -577,21 +806,11 @@ impl Exec {
         // A screenshot of a failure must not turn into a second failure: bounded and best effort.
         let png = tokio::time::timeout(Duration::from_secs(15), d.screenshot()).await.ok()?.ok()?;
         self.shots += 1;
-        let dir = self.cfg.artifacts_dir.join(self.device().file_safe()).join(format!(
-            "{}-{}",
-            self.job.id,
-            sanitize(&self.job.flow.name)
-        ));
+        let dir = self.artifacts_dir();
         tokio::fs::create_dir_all(&dir).await.ok()?;
         let path = dir.join(format!("{:02}-{}.png", self.shots, sanitize(name)));
         tokio::fs::write(&path, png).await.ok()?;
-        self.artifacts.push(path.clone());
-        self.events.send(RunEvent::Artifact {
-            job: self.job.id,
-            device: self.device(),
-            kind: "screenshot".into(),
-            path: path.display().to_string(),
-        });
+        self.add_artifact("screenshot", path.clone());
         Some(path)
     }
 
@@ -670,7 +889,7 @@ impl Exec {
                 }
             }
             StepKind::Tap(spec) => {
-                let (p, b) = self.locate(spec, timeout).await?;
+                let (p, b) = self.locate_to_touch(spec, timeout).await?;
                 self.touch(TouchKind::Tap, p, None, Duration::ZERO);
                 self.act(d.tap(p)).await?;
                 if b.is_some() {
@@ -678,12 +897,12 @@ impl Exec {
                 }
             }
             StepKind::DoubleTap(spec) => {
-                let (p, _) = self.locate(spec, timeout).await?;
+                let (p, _) = self.locate_to_touch(spec, timeout).await?;
                 self.touch(TouchKind::DoubleTap, p, None, Duration::ZERO);
                 self.act(d.double_tap(p)).await?;
             }
             StepKind::LongPress { target, hold } => {
-                let (p, _) = self.locate(target, timeout).await?;
+                let (p, _) = self.locate_to_touch(target, timeout).await?;
                 self.touch(TouchKind::LongPress, p, None, *hold);
                 self.act(d.long_press(p, *hold)).await?;
             }
@@ -735,6 +954,10 @@ impl Exec {
                 self.act(d.erase(*n)).await?;
             }
             StepKind::Key(k) => {
+                // A phone drops a Back pressed while the page is still changing.
+                if *k == Key::Back && self.acted.is_some() {
+                    self.snapshot().await?;
+                }
                 self.act(d.key(*k)).await?;
                 if *k == Key::Back {
                     self.keyboard_maybe_open = false;
@@ -812,10 +1035,12 @@ impl Exec {
                 }
             }
             StepKind::WaitSettle => {
+                self.still = None;
                 self.snapshot().await?;
             }
             StepKind::WaitFor(dur) => {
                 self.sleep(*dur).await?;
+                self.still = None;
             }
             StepKind::Assert { check, message } => {
                 let failed = self.assert(check, timeout).await?;
@@ -855,6 +1080,8 @@ impl Exec {
                         }
                         break;
                     }
+                    // Each round looks at the screen anew.
+                    self.still = None;
                     if let Some(c) = while_
                         && !self.condition(c).await?
                     {
@@ -962,14 +1189,81 @@ impl Exec {
                     Some(t) => self.render(t)?,
                     None => format!("step-{}", path.replace('.', "_")),
                 };
+                // A picture of a screen still loading is rarely what was meant: wait for it to
+                // settle first, as `wait: { settle: true }` does.
+                self.snapshot().await?;
                 if self.save_screenshot(&name).await.is_none() {
                     return Ok(Outcome::Error("could not take or save the screenshot".into()));
+                }
+            }
+            StepKind::StartVideo(name) => {
+                if let Some(f) = self.film.as_mut().filter(|f| f.whole) {
+                    // Asked for by the flow: keep it, however the flow ends.
+                    f.if_failed = false;
+                    self.log("the whole flow is being filmed already".into());
+                    return Ok(Outcome::Pass);
+                }
+                let name = match name {
+                    Some(t) => self.render(t)?,
+                    None => format!("step-{}", path.replace('.', "_")),
+                };
+                // Without a `stop_video` in between, the next part starts here.
+                self.save_film().await.map_err(Outcome::Error)?;
+                self.start_film(name, false, false).await?;
+            }
+            StepKind::StopVideo => {
+                if self.film.is_none() {
+                    return Ok(Outcome::Fail("nothing is being filmed: add `start_video` before this step".into()));
+                }
+                if self.film.as_ref().is_some_and(|f| !f.whole) {
+                    self.save_film().await.map_err(Outcome::Error)?;
                 }
             }
             StepKind::Fail(t) => return Ok(Outcome::Fail(self.render(t)?)),
             StepKind::Log(t) => {
                 let m = self.render(t)?;
                 self.log(m);
+            }
+            StepKind::OpenLink(t) => {
+                let url = self.render(t)?;
+                self.act(d.open_link(&url)).await?;
+                self.keyboard_maybe_open = false;
+            }
+            StepKind::SetLocation(at) => self.act(d.set_location(*at)).await?,
+            StepKind::Appearance(dark) => self.act(d.set_appearance(*dark)).await?,
+            StepKind::Background(away) => {
+                let app = self.current_app()?;
+                self.act(d.key(Key::Home)).await?;
+                self.sleep(*away).await?;
+                let opts = LaunchOptions { stop_first: false, ..LaunchOptions::default() };
+                self.act(d.launch_app(&app, &opts)).await?;
+                self.keyboard_maybe_open = false;
+            }
+            StepKind::Install { android, ios } => {
+                let file = match d.platform() {
+                    orbit_core::Platform::Android => android,
+                    orbit_core::Platform::Ios => ios,
+                };
+                let Some(file) = file else {
+                    return Ok(Outcome::Fail(format!(
+                        "install has no file for {}: add `{}: <file>`",
+                        d.platform().label(),
+                        if d.platform() == orbit_core::Platform::Android { "android" } else { "ios" }
+                    )));
+                };
+                let rendered = PathBuf::from(self.render(file)?);
+                let full = match self.job.flow.path.parent() {
+                    Some(dir) if rendered.is_relative() => dir.join(&rendered),
+                    _ => rendered,
+                };
+                self.act(d.install_app(&full)).await?;
+            }
+            StepKind::Uninstall(app) => {
+                let app = match app {
+                    Some(t) => self.render(t)?,
+                    None => self.current_app()?,
+                };
+                self.act(d.uninstall_app(&app)).await?;
             }
         }
         Ok(Outcome::Pass)
@@ -1152,7 +1446,37 @@ pub fn describe(kind: &StepKind) -> String {
         }
         StepKind::Fail(t) => format!("fail {}", orbit_core::quote(&t.to_string())),
         StepKind::Log(t) => format!("log {}", orbit_core::quote(&t.to_string())),
+        StepKind::OpenLink(t) => format!("open link {}", orbit_core::quote(&t.to_string())),
+        StepKind::SetLocation(Some((lat, lon))) => format!("set location {lat}, {lon}"),
+        StepKind::SetLocation(None) => "set location off".into(),
+        StepKind::Appearance(dark) => format!("appearance {}", if *dark { "dark" } else { "light" }),
+        StepKind::Background(d) => format!("background {}", format_duration(*d)),
         other => other.key().replace('_', " "),
+    }
+}
+
+/// Where to touch an element: its middle, except a switch as wide as its row (iOS Settings
+/// gives a named switch the whole row, and a touch on its label does nothing): its knob, at
+/// the right end.
+fn touch_point(b: Bounds, class: &str) -> Point {
+    let switch = class.ends_with("Switch") || class.ends_with("Toggle");
+    if switch && b.width() > b.height() * 3 {
+        Point::new(b.right - b.height(), b.top + b.height() / 2)
+    } else {
+        b.center()
+    }
+}
+
+#[cfg(test)]
+mod touch_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_wide_switch_is_touched_on_its_knob() {
+        // "Precise Location" in iOS Settings: the switch spans the row, its knob is at the end.
+        assert_eq!(touch_point(Bounds::new(336, 446, 704, 474), "Switch"), Point::new(676, 460));
+        assert_eq!(touch_point(Bounds::new(643, 446, 706, 474), "Switch"), Point::new(674, 460));
+        assert_eq!(touch_point(Bounds::new(0, 0, 400, 40), "Button"), Point::new(200, 20));
     }
 }
 

@@ -168,8 +168,7 @@ impl Studio {
             .occlude()
             .flex()
             .child(fold("fold-left", "Side bar (⌘B)", Icon::PanelLeft, Split::Left, self.sizes.left_open))
-            .child(fold("fold-panel", "Output panel (⌘J)", Icon::PanelBottom, Split::Bottom, self.sizes.bottom_open))
-            .child(fold("fold-right", "Properties (⌥⌘B)", Icon::PanelRight, Split::Props, self.sizes.props_open));
+            .child(fold("fold-panel", "Output panel (⌘J)", Icon::PanelBottom, Split::Bottom, self.sizes.bottom_open));
         let bar = div().flex().items_center().gap_3().h(px(crate::window::BAR_H)).px_3().flex_none();
         let end = std::rc::Rc::clone(&self.bar_end);
         let measure =
@@ -257,9 +256,10 @@ impl Studio {
         cx.notify();
     }
 
-    pub(super) fn status_line(&self) -> impl IntoElement {
+    pub(super) fn status_line(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let m = &self.metrics;
         let avg = if m.renders > 0 { m.render_total.as_secs_f64() * 1000.0 / m.renders as f64 } else { 0.0 };
+        let saved = orbit_studio::files::named_in(&self.status, &self.saved).into_iter().next().map(|(_, f)| f);
         let mode = match self.mode {
             Mode::Record => ("● Recording", FAIL),
             Mode::Inspect => ("◎ Inspecting", ACCENT),
@@ -281,8 +281,14 @@ impl Studio {
             })
             .child(
                 div()
+                    .id("status-text")
                     .flex_1()
                     .truncate()
+                    .when_some(saved, |d, file| {
+                        d.cursor_pointer()
+                            .hover(|s| s.text_color(c(ACCENT)))
+                            .on_click(cx.listener(move |s, _, _, cx| s.open_saved(&file, cx)))
+                    })
                     .when(orbit_studio::status::is_problem(&self.status), |d| d.text_color(c(FAIL)))
                     .child(self.status.clone()),
             )
@@ -290,7 +296,7 @@ impl Studio {
     }
 }
 
-fn logo(name: bool) -> impl IntoElement {
+pub(super) fn logo(name: bool) -> impl IntoElement {
     div()
         .flex()
         .items_center()

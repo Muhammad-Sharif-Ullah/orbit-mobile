@@ -21,6 +21,8 @@
  *   DUMP                      -> uiautomator-compatible XML of the active window
  *   TAP x y
  *   SWIPE x1 y1 x2 y2 ms      (also long press: same start and end point)
+ *   FINGER DOWN|MOVE|UP x y   one live touch event, not waited for; x and y are parts of the
+ *                             screen, from 0 to 1
  *   TYPE <base64 UTF-8>       key events when the keyboard map can produce every character,
  *                             otherwise appended to the focused field's text (any language)
  *   KEY <keycode> [<keycode>...]  pressed in order (one round trip for many deletes)
@@ -62,6 +64,8 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
@@ -181,6 +185,13 @@ public final class Agent {
         } catch (Throwable ignored) {
             // stdin broke: the host is gone.
         }
+        try {
+            if (fingerDown != 0) {
+                finger("UP", fingerX, fingerY);
+            }
+        } catch (Throwable ignored) {
+            // Nothing more to do.
+        }
         System.exit(0);
     }
 
@@ -203,9 +214,15 @@ public final class Agent {
                     waitForScrollToStop();
                     tap(Integer.parseInt(p[1]), Integer.parseInt(p[2]));
                     break;
+                case "STILL":
+                    windowsStill();
+                    break;
                 case "SWIPE":
                     swipe(Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]),
                             Integer.parseInt(p[4]), Long.parseLong(p[5]));
+                    break;
+                case "FINGER":
+                    finger(p[1], Float.parseFloat(p[2]), Float.parseFloat(p[3]));
                     break;
                 case "TYPE":
                     type(new String(Base64.getDecoder().decode(p.length > 1 ? p[1] : ""), StandardCharsets.UTF_8));
@@ -246,6 +263,8 @@ public final class Agent {
         if (shot == null) {
             throw new IllegalStateException("the screen could not be captured (secure window or screen off)");
         }
+        screenWidth = shot.getWidth();
+        screenHeight = shot.getHeight();
         Bitmap out = shot;
         if (maxWidth > 0 && shot.getWidth() > maxWidth) {
             int h = Math.max(1, Math.round(shot.getHeight() * (maxWidth / (float) shot.getWidth())));
@@ -483,6 +502,38 @@ public final class Agent {
         touch(MotionEvent.ACTION_UP, x2, y2, down, down + dur, true);
     }
 
+    /** When the live finger went down; 0 while it is up. */
+    private long fingerDown;
+    private float fingerX;
+    private float fingerY;
+    /** The size of the last picture: the screen the way it is turned now. */
+    private int screenWidth;
+    private int screenHeight;
+
+    void finger(String phase, float x, float y) {
+        if (screenWidth == 0) {
+            frame(1, 1);
+        }
+        long now = SystemClock.uptimeMillis();
+        int action = MotionEvent.ACTION_MOVE;
+        if (phase.equals("DOWN")) {
+            action = MotionEvent.ACTION_DOWN;
+            fingerDown = now;
+        } else if (phase.equals("UP")) {
+            action = MotionEvent.ACTION_UP;
+        }
+        if (fingerDown == 0) {
+            return;
+        }
+        long down = fingerDown;
+        fingerX = x;
+        fingerY = y;
+        if (action == MotionEvent.ACTION_UP) {
+            fingerDown = 0;
+        }
+        touch(action, Math.min(x, 0.9999f) * screenWidth, Math.min(y, 0.9999f) * screenHeight, down, now, false);
+    }
+
     static void sleepUntil(long uptime) {
         long d = uptime - SystemClock.uptimeMillis();
         if (d > 0) {
@@ -500,14 +551,52 @@ public final class Agent {
         }
     }
 
+    /**
+     * A key press, waited for until the app has handled it but not until the window animation it
+     * starts has ended: that took about 0.6 s for each Back. The host reads the screen until it
+     * is still, so nothing is done on a moving one. Taps keep the platform's wait: it is short.
+     */
     void inject(InputEvent e) {
+        if (injectNoAnimationWait != null) {
+            try {
+                if (!Boolean.TRUE.equals(injectNoAnimationWait.invoke(ui, e, true, false))) {
+                    throw new IllegalStateException("the system refused the input event");
+                }
+                return;
+            } catch (InvocationTargetException x) {
+                // It ran and failed: the key may have been sent, so do not send it again.
+                throw new IllegalStateException(oneLine(x.getCause()));
+            } catch (ReflectiveOperationException x) {
+                // Nothing was sent by a call that is not allowed: use the public way from now on.
+                injectNoAnimationWait = null;
+            }
+        }
         inject(e, true);
+    }
+
+    /** {@code injectInputEvent(event, sync, waitForAnimations)}: hidden, not on every Android. */
+    private Method injectNoAnimationWait = findInject();
+
+    private static Method findInject() {
+        try {
+            return UiAutomation.class.getMethod("injectInputEvent", InputEvent.class, boolean.class, boolean.class);
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
     }
 
     void inject(InputEvent e, boolean wait) {
         if (!ui.injectInputEvent(e, wait)) {
             throw new IllegalStateException("the system refused the input event");
         }
+    }
+
+    /**
+     * Wait until no window slides or fades. Android holds every touch back until then, so a point
+     * read from a window on its way is the wrong one by the time the finger comes down.
+     */
+    void windowsStill() throws ReflectiveOperationException {
+        UiAutomation.class.getMethod("syncInputTransactions", boolean.class).invoke(ui, true);
     }
 
     void key(int code) {

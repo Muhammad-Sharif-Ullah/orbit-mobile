@@ -62,7 +62,28 @@ impl Studio {
             .when(!folded && count > 0, |d| d.child(div().text_xs().text_color(c(FAINT)).child(count.to_string())));
         let overview = item(Page::Overview, Icon::Home, "go-overview", "Overview");
         let tests = item(Page::Explorer, Icon::Files, "go-tests", "Tests");
-        let settings = item(Page::Settings, Icon::Settings, "go-settings", "Settings");
+        let alerts = self.settings_alerts();
+        let settings = item(Page::Settings, Icon::Settings, "go-settings", "Settings").when(alerts > 0, |d| {
+            // A count on the gear, like an app badge.
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(18.))
+                    .top(px(2.))
+                    .min_w(px(14.))
+                    .h(px(14.))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(c(ACCENT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(9.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(gpui::white())
+                    .child(alerts.to_string()),
+            )
+        });
         div()
             .w(px(self.sizes.sidebar()))
             .flex_none()
@@ -78,5 +99,31 @@ impl Studio {
             .child(devices)
             .map(|d| if folded { d.child(div().flex_1()) } else { d.child(self.explorer(window, cx)) })
             .child(settings)
+            .child(
+                // Fold the side bar to its icons, or open it again (also ⌘B).
+                div()
+                    .id("fold-sidebar")
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(c(FAINT))
+                    .hover(|s| s.bg(c(crate::theme::HOVER)).text_color(c(crate::theme::TEXT)))
+                    .child(crate::icons::icon(crate::icons::Icon::PanelLeft, 16.))
+                    .map(|d| {
+                        if folded {
+                            d.tooltip(crate::theme::tip("Expand side bar (⌘B)"))
+                        } else {
+                            d.child("Collapse")
+                        }
+                    })
+                    .on_click(cx.listener(|s, _: &gpui::ClickEvent, _, cx| {
+                        s.toggle_panel(orbit_studio::panels::Split::Left, cx)
+                    })),
+            )
     }
 }

@@ -70,7 +70,13 @@ the next start, and so is what is folded.
   changes, and before a click is recorded on a changed picture, so the selector always
   names what was clicked. The header shows the device and an always-visible fps badge
   ("paused Ns" when the picture is old). Next to the picture: Back, Home, Enter, Type text (opens
-  a box under it), Hide keyboard and Refresh. In **Interact**, clicks, long
+  a box under it), Hide keyboard, Refresh, Turn the screen and Screenshot (the visible
+  screen, or the full page: Orbit scrolls down and joins the pictures; saved in the project's
+  `screenshots` folder and copied). Turning is not recorded: flows have no step for it.
+  **Record a video** films the device until you press it again; each video is its own file in the
+  project's `recordings` folder. While recording a flow it also adds `start_video` and
+  `stop_video`. **Record video** in the menu next to Run Test films every run, one file per flow.
+  Save a video before you quit Orbit, or it is lost. In **Interact**, clicks, long
   presses, drags, scrolls, your keyboard (⌘V pastes) and the buttons beside the picture use the
   device, and nothing is added to the flow; in Inspect those buttons are not recorded either.
   In **Inspect**, hovering outlines
@@ -96,8 +102,38 @@ the next start, and so is what is folded.
   app's name) is never used as the target, since tapping it taps its middle. Drags that
   start at a screen edge keep their exact points (`swipe: { from, to }`), so pulling down
   the notification shade or swiping up from the home bar replays as done.
-- **Properties:** the element under the pointer (or picked): suggested selector, ID,
-  accessibility ID, hint, text, class, bounds, state; Tap, Copy selector, Assert visible.
+- **Inspector** (the right panel, ⌥⌘B): the whole screen tree on top,
+  the picked element below (suggested selector, ID, accessibility ID, hint, text, class, bounds,
+  state; Tap, Copy selector, Assert visible); drag the line between them. Close the details with
+  their ×, Escape (in the tree or in Inspect) or a second click on the picked row; with nothing
+  picked or under the pointer, the tree takes the whole panel.
+  - **Tree:** hover a row to outline it on the picture, click to pick it; a click on the picture
+    (Inspect) opens the tree down to that element. Arrow keys move and fold, Escape clears the
+    pick. Dots: green has an ID, blue only text or a label, grey nothing to find it by.
+  - Chains of empty containers (Flutter has many) fold into one row, `Other ×7 (empty
+    containers)`: double-click it to see each. Empty containers with nothing inside, and
+    off-screen elements, are left out; the second switch shows everything.
+  - **Filter** by ID, text, label, hint or class: matches stay with the elements above them.
+  - **Outline all** (the first switch, or ◎ above the picture in Inspect) draws every element's
+    box, coloured like the dots. Text on the picture with no box around it is not in the tree
+    at all: the app gives it no semantics, so no tool can read it (VoiceOver neither).
+  - **Missing labels:** what a person can tap or see (tappable, or a picture or text) with no
+    ID and no label. Copy for developers gives the list with the fix for Android, iOS and
+    Flutter (`Semantics(identifier: …, label: …)`). `orbit inspect --missing-labels` prints
+    the same.
+  - Copy the tree as text with the third switch; Refresh reads the screen again (it says when
+    the picture changed since).
+- **Device actions** (the sliders button beside the picture): open a link, set or clear a
+  location, dark or light mode, send the app to the background for 5 s, install an app (a file
+  or `.app` folder), uninstall the app in front. In Record each becomes a step; otherwise it is
+  done at once. While typing a flow, the same steps come with a ready value
+  (`set_location: { lat: 23.8103, lon: 90.4125 }`).
+- **Performance** (the pulse button beside the picture): CPU, memory, data and frames of the app
+  in front, read once a second, with a line for the last two minutes. Memory turns orange when
+  it keeps growing. While it is open, Run Test measures too, and the findings (possible leaks
+  in loops, slowest steps, steps that used the most memory or data, janky steps) show under the
+  charts and in Output. A measure the device cannot give shows "—" with the reason: frames on a
+  simulator, for example.
 - **Bottom panel:** Output, Test Steps, Results; click a line to
   pick it (shift-click or drag for more, ⌘A for all) and copy it with ⌘C or the button that shows
   on it; the copy button in the corner copies the whole tab; click the active tab (or ▾) to fold it.
@@ -195,3 +231,34 @@ come back in 9 more runs. `--no-ios` hides simulators.
   `--features pictures`) saves pictures of the windows for a person to check.
 - Side by side reads each device's picture about four times a second. It was tested with simulated
   devices only.
+
+## Live touch and the moving picture
+
+In **Interact**, clicks, drags and scrolling reach simulators and Android devices while they
+happen: Orbit holds a finger on the screen that follows the mouse (`studio::finger`). Record still
+gathers a scroll into one swipe, because a flow needs a step it can repeat, and so do real iPhones
+and iPads and a simulator on its side. The element tree is read once the screen rests: each read
+makes the app on the device pause. A simulator's picture comes as plain pixels, up to 60 a second.
+
+## Shortcuts and saved files
+
+Every action of the window has a key; **Settings › Keyboard shortcuts** lists them from the table
+the window itself uses (`studio::shortcuts`). On Windows and Linux, Ctrl takes the place of ⌘.
+In the Output panel, a click on a saved picture or video opens it, and **Show in folder** shows
+where it is. Only files Orbit saved in this session are links.
+
+## The command line
+
+**Settings › Command line** shows whether the `orbit` command is installed and which version.
+**Install** or **Update** puts the copy that comes with the app in place: over the one found when
+that folder is the person's, else in `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\Orbit`),
+and on PATH (a line marked "added by the Orbit installer" in the shell's start file; on Windows
+the user's PATH). The card also shows the one-line installer, `packaging/install/install.sh` and
+`install.ps1`, which every release carries; `orbit update` runs it.
+**Uninstall** (or `orbit uninstall`) removes the program and the PATH line again.
+
+## About
+
+The About page is `apps/desktop/assets/about.md`: headings (`#`, `##`), paragraphs and list items,
+and links written `- [label](https://…)`, shown with a GitHub, LinkedIn or web icon. `{version}`
+becomes the app's version. Edit the file and build again to change the page.

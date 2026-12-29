@@ -13,7 +13,7 @@ use orbit_core::{FlowStatus, RunEvent, StepStatus, format_duration, parse_durati
 use orbit_driver::Driver;
 use orbit_mock::MockDevice;
 use orbit_report::{Formats, RunMeta};
-use orbit_runner::{EventSink, RunConfig};
+use orbit_runner::{EventSink, RunConfig, Video};
 use orbit_scheduler::{DeviceSlot, SchedulerConfig, Strategy, expand, run_all, shard};
 use tokio_util::sync::CancellationToken;
 
@@ -67,6 +67,14 @@ pub struct RunArgs {
     /// Where screenshots and reports go.
     #[arg(long, default_value = "orbit-artifacts")]
     pub artifacts_dir: PathBuf,
+    /// Film every flow: one video per flow, in the artifacts directory and the HTML report.
+    /// `--video=failed` keeps only the videos of flows that did not pass.
+    #[arg(long, value_name = "WHICH", num_args = 0..=1, require_equals = true, default_missing_value = "all", value_parser = ["all", "failed"])]
+    pub video: Option<String>,
+    /// Measure the app under test while it runs: CPU, memory, data and janky frames, with
+    /// possible leaks and the slowest steps (Android, and iOS simulators).
+    #[arg(long)]
+    pub perf: bool,
     /// Reports to write into the artifacts directory: json, junit, html, all or none.
     #[arg(long, default_value = "all")]
     pub report: String,
@@ -257,6 +265,11 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
             }
         });
     }
+    let video = match args.video.as_deref() {
+        None => Video::Off,
+        Some("failed") => Video::Failed,
+        Some(_) => Video::All,
+    };
     let cfg = SchedulerConfig {
         strategy: if args.replicate { Strategy::Replicate } else { Strategy::Shard },
         parallel: args.parallel,
@@ -265,7 +278,14 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
         fail_fast: args.fail_fast,
         health_checks: !args.no_health_check,
         health_timeout: Duration::from_secs(20),
-        run: RunConfig { env, step_timeout, artifacts_dir: args.artifacts_dir.clone(), ..RunConfig::default() },
+        run: RunConfig {
+            env,
+            step_timeout,
+            artifacts_dir: args.artifacts_dir.clone(),
+            video,
+            perf: args.perf,
+            ..RunConfig::default()
+        },
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let multi = slots.len() > 1;
@@ -285,6 +305,10 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
         eprintln!();
         for o in &summary.outcomes {
             let r = &o.result;
+            if let Some(p) = &r.perf {
+                let name = r.row.as_ref().map_or_else(|| r.flow.clone(), |row| format!("{} [{row}]", r.flow));
+                eprint!("{name} on {}: {}", r.device, p.text());
+            }
             if r.status.is_ok() && r.status != FlowStatus::Flaky {
                 continue;
             }
@@ -379,6 +403,9 @@ fn print_event(e: &RunEvent, json: bool, verbose: bool, multi: bool, ui: Ui) {
                 badge(*status, ui),
                 ui.dim(&format_duration(Duration::from_millis(*duration_ms)))
             );
+        }
+        RunEvent::Artifact { device, kind, path, .. } if kind == "video" => {
+            eprintln!("{}  video: {path}", tag(device));
         }
         RunEvent::DeviceState { device, state, message } if state != "ready" => {
             eprintln!(

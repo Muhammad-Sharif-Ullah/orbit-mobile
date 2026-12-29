@@ -246,8 +246,26 @@ pub enum StepKind {
     Set(Vec<(String, Template)>),
     Script(String),
     Screenshot(Option<Template>),
+    /// Film from here on, until `stop_video` or the end of the flow.
+    StartVideo(Option<Template>),
+    StopVideo,
     Fail(Template),
     Log(Template),
+    /// Open a web or deep link, as tapping it would.
+    OpenLink(Template),
+    /// Pretend the device is here (latitude, longitude); `None` gives back its real position.
+    SetLocation(Option<(f64, f64)>),
+    /// Dark (true) or light appearance for the whole device.
+    Appearance(bool),
+    /// Send the app away (Home) for this long, then bring it back as it was.
+    Background(Duration),
+    /// Install an app file; paths relative to the flow file, one per platform.
+    Install {
+        android: Option<Template>,
+        ios: Option<Template>,
+    },
+    /// Remove an app (the flow's app when not named).
+    Uninstall(Option<Template>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,8 +311,16 @@ impl StepKind {
             StepKind::Set(_) => "set",
             StepKind::Script(_) => "script",
             StepKind::Screenshot(_) => "screenshot",
+            StepKind::StartVideo(_) => "start_video",
+            StepKind::StopVideo => "stop_video",
             StepKind::Fail(_) => "fail",
             StepKind::Log(_) => "log",
+            StepKind::OpenLink(_) => "open_link",
+            StepKind::SetLocation(_) => "set_location",
+            StepKind::Appearance(_) => "appearance",
+            StepKind::Background(_) => "background",
+            StepKind::Install { .. } => "install",
+            StepKind::Uninstall(_) => "uninstall",
         }
     }
 

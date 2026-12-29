@@ -94,8 +94,16 @@ fn step_detail(key: &str) -> &'static str {
         "set" => "set a variable",
         "script" => "run a script",
         "screenshot" => "save a picture",
+        "start_video" => "film from here on",
+        "stop_video" => "save the video",
         "fail" => "stop with an error",
         "log" => "write to the output",
+        "open_link" => "open a web or deep link",
+        "set_location" => "pretend a GPS position",
+        "appearance" => "dark or light mode",
+        "background" => "leave the app, then come back",
+        "install" => "install an app file",
+        "uninstall" => "remove an app",
         _ => "step",
     }
 }
@@ -110,9 +118,32 @@ fn option_detail(key: &str) -> &'static str {
     }
 }
 
+/// A ready value for steps whose shape is hard to remember: the device controls.
+fn template(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "open_link" => "\"https://example.com\"",
+        "set_location" => "{ lat: 23.8103, lon: 90.4125 }",
+        "appearance" => "dark",
+        "background" => "5s",
+        "install" => "{ android: app.apk, ios: App.app }",
+        _ => return None,
+    })
+}
+
 /// `launch` and the like stand alone; the others need a value.
 fn stands_alone(key: &str) -> bool {
-    matches!(key, "launch" | "stop" | "clear_data" | "back" | "home" | "hide_keyboard" | "screenshot")
+    matches!(
+        key,
+        "launch"
+            | "stop"
+            | "clear_data"
+            | "back"
+            | "home"
+            | "hide_keyboard"
+            | "screenshot"
+            | "start_video"
+            | "stop_video"
+    )
 }
 
 fn suggestion(label: &str, detail: &str, insert: impl Into<String>) -> Suggestion {
@@ -220,7 +251,10 @@ fn candidates<'a>(
     }
     let dash = if item { "" } else { "- " };
     let end = |k: &str| if stands_alone(k) { "" } else { ": " };
-    let steps = STEP_KEYS.iter().map(|k| suggestion(k, step_detail(k), format!("{dash}{k}{}", end(k))));
+    let steps = STEP_KEYS.iter().map(|k| match template(k) {
+        Some(t) => suggestion(k, step_detail(k), format!("{dash}{k}: {t}")),
+        None => suggestion(k, step_detail(k), format!("{dash}{k}{}", end(k))),
+    });
     Some((body, steps.collect()))
 }
 
@@ -403,6 +437,15 @@ mod tests {
         let c = at(&format!("{TOP}  - ta|"), false).unwrap();
         assert_eq!((c.from, c.items[0].insert.as_str()), (4, "tap: "));
         assert!(inserts(&format!("{TOP}  - ho|")).contains(&"home".to_string()));
+    }
+
+    #[test]
+    fn device_controls_come_with_a_ready_value() {
+        assert!(
+            inserts(&format!("{TOP}  - set_lo|")).contains(&"set_location: { lat: 23.8103, lon: 90.4125 }".to_string())
+        );
+        assert!(inserts(&format!("{TOP}  - appear|")).contains(&"appearance: dark".to_string()));
+        assert!(inserts(&format!("{TOP}  - open|")).contains(&"open_link: \"https://example.com\"".to_string()));
     }
 
     #[test]

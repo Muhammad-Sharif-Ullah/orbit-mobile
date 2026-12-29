@@ -24,7 +24,7 @@ pub struct Drag {
 
 impl Drag {
     pub fn is_vertical(&self) -> bool {
-        self.split != Split::Bottom
+        !self.split.is_horizontal()
     }
 }
 
@@ -63,7 +63,7 @@ impl Studio {
             }
             Split::Props => self.sizes.props_open = !self.sizes.props_open,
             Split::Bottom => self.sizes.bottom_open = !self.sizes.bottom_open,
-            Split::Preview => return,
+            Split::Preview | Split::Tree => return,
         }
         self.save_panels();
         cx.notify();
@@ -112,12 +112,13 @@ impl Studio {
             Split::Preview => self.preview_w.get(),
             Split::Props => self.sizes.props,
             Split::Bottom => self.sizes.bottom,
+            Split::Tree => self.sizes.tree,
         }
     }
 
     /// The handle on an edge: the gap between two panels, with a line that shows on hover.
     pub(super) fn splitter(&self, split: Split, cx: &mut Context<Self>) -> impl IntoElement {
-        let vertical = split != Split::Bottom;
+        let vertical = !split.is_horizontal();
         let active = self.drag.is_some_and(|d| d.split == split);
         let line = div().rounded_full().when(active, |d| d.bg(c(ACCENT))).group_hover("split", |s| s.bg(c(ACCENT)));
         let line = if vertical { line.w(px(2.)).h_full() } else { line.h(px(2.)).w_full() };
@@ -126,6 +127,7 @@ impl Studio {
             Split::Preview => "split-preview",
             Split::Props => "split-props",
             Split::Bottom => "split-bottom",
+            Split::Tree => "split-tree",
         };
         let handle =
             div().id(id).flex_none().flex().items_center().justify_center().group("split").child(line).on_mouse_down(
@@ -160,11 +162,12 @@ impl Studio {
             self.end_drag(cx);
             return;
         }
-        let vertical = d.split != Split::Bottom;
+        let vertical = !d.split.is_horizontal();
         let pos = if vertical { f32::from(ev.position.x) } else { f32::from(ev.position.y) };
         let delta = pos - d.start;
-        // The explorer grows to the right; the others sit right of (or below) their edge.
-        let size = if d.split == Split::Left { d.size + delta } else { d.size - delta };
+        // The explorer grows to the right and the tree down; the others sit right of (or below)
+        // their edge.
+        let size = if matches!(d.split, Split::Left | Split::Tree) { d.size + delta } else { d.size - delta };
         self.sizes.set(d.split, size);
         cx.notify();
     }

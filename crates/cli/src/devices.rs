@@ -22,7 +22,11 @@ pub async fn booted_simulators() -> Vec<Target> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    orbit_ios::list_targets().await
+    let (targets, slow) = orbit_ios::list_targets().await;
+    if let Some(slow) = slow {
+        eprintln!("warning: {slow}");
+    }
+    targets
 }
 
 /// An iOS simulator or device named by UDID or by its name.
@@ -92,9 +96,7 @@ pub async fn devices(json: bool, health: bool, ui: Ui) -> anyhow::Result<u8> {
         return Ok(EXIT_PASS);
     }
     if rows.is_empty() {
-        eprintln!(
-            "No devices. Connect a phone with USB debugging on, start an emulator, or boot an iOS simulator, then run `orbit devices` again."
-        );
+        eprintln!("{}", no_devices(std::env::consts::OS));
         return Ok(EXIT_INFRA);
     }
     for (info, h) in &rows {
@@ -252,7 +254,7 @@ pub async fn doctor(ui: Ui) -> anyhow::Result<u8> {
 }
 
 /// Pick a device: the given serial, or the only online device.
-pub async fn pick_android(serial: Option<&str>) -> anyhow::Result<(Arc<dyn Driver>, DeviceInfo)> {
+pub async fn pick_device(serial: Option<&str>) -> anyhow::Result<(Arc<dyn Driver>, DeviceInfo)> {
     if let Some(wanted) = serial {
         let sims = booted_simulators().await;
         if let Some(sim) = find_simulator(&sims, wanted) {
@@ -262,7 +264,26 @@ pub async fn pick_android(serial: Option<&str>) -> anyhow::Result<(Arc<dyn Drive
             bail!("{why}");
         }
     }
-    let adb = Adb::discover()?;
+    // Without a name: the only device that is on, Android or a running simulator.
+    let adb = Adb::discover();
+    if serial.is_none() {
+        let sims = booted_simulators().await;
+        let android = match &adb {
+            Ok(adb) => list_devices(adb).await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let mut ids: Vec<String> = android.iter().filter(|d| d.status.is_online()).map(|d| d.id.to_string()).collect();
+        ids.extend(sims.iter().map(|s| s.info().id.to_string()));
+        match (ids.as_slice(), sims.as_slice()) {
+            ([_], [sim]) => return Ok((Arc::new(IosDriver::new(Arc::new(IosHost::new()), sim.clone())), sim.info())),
+            ([], _) => {
+                bail!("no device is on; connect one, start an emulator or a simulator, then check with `orbit devices`")
+            }
+            ([_], []) => {}
+            (many, _) => bail!("{} devices are on ({}); choose one with --device", many.len(), many.join(", ")),
+        }
+    }
+    let adb = adb?;
     let list = list_devices(&adb).await?;
     let online: Vec<&DeviceInfo> = list.iter().filter(|d| d.status.is_online()).collect();
     let info = match serial {
@@ -284,7 +305,22 @@ pub async fn pick_android(serial: Option<&str>) -> anyhow::Result<(Arc<dyn Drive
     Ok((Arc::new(AndroidDriver::new(adb.clone(), info.id.as_str())), info.clone()))
 }
 
-pub async fn inspect(device: Option<&str>, mock: Option<&Path>, json: bool, all: bool, ui: Ui) -> anyhow::Result<u8> {
+/// What `orbit inspect` prints.
+#[derive(Debug, Clone, Copy)]
+pub enum Show {
+    Elements {
+        json: bool,
+        all: bool,
+    },
+    /// The elements without an ID or label, for the app's developers.
+    MissingLabels,
+}
+
+pub async fn inspect(device: Option<&str>, mock: Option<&Path>, what: Show, ui: Ui) -> anyhow::Result<u8> {
+    let (json, all) = match what {
+        Show::Elements { json, all } => (json, all),
+        Show::MissingLabels => (false, false),
+    };
     let driver: Arc<dyn Driver> = match mock {
         Some(spec) => {
             let app = orbit_mock::load_spec(spec).with_context(|| format!("loading mock app {}", spec.display()))?;
@@ -294,17 +330,27 @@ pub async fn inspect(device: Option<&str>, mock: Option<&Path>, json: bool, all:
             dev.launch_app(&package, &orbit_driver::LaunchOptions::default()).await?;
             Arc::new(dev)
         }
-        None => pick_android(device).await?.0,
+        None => pick_device(device).await?.0,
     };
     let started = tokio::time::Instant::now();
-    // The first time on a real iPhone or iPad this also builds and installs the helper.
-    let real_ios = driver.platform() == orbit_core::Platform::Ios
-        && driver.device_info().await.is_ok_and(|info| !info.is_emulator);
-    let limit = Duration::from_secs(if real_ios { 15 * 60 } else { 30 });
+    // On iOS this may also start the helper (10-20 s, more on a busy Mac), and the first time on
+    // a real iPhone or iPad build and install it.
+    let ios = driver.platform() == orbit_core::Platform::Ios;
+    let real_ios = ios && driver.device_info().await.is_ok_and(|info| !info.is_emulator);
+    let limit = Duration::from_secs(match (ios, real_ios) {
+        (_, true) => 15 * 60,
+        (true, false) => 120,
+        _ => 30,
+    });
     let h = tokio::time::timeout(limit, driver.hierarchy())
         .await
         .with_context(|| format!("reading the screen took over {}s; is the device responsive?", limit.as_secs()))??;
     let took = started.elapsed();
+    if matches!(what, Show::MissingLabels) {
+        let list = orbit_studio::tree::missing_labels(&h);
+        print!("{}", orbit_studio::tree::missing_report(&h, &list, driver.platform()));
+        return Ok(EXIT_PASS);
+    }
     if json {
         for (i, e) in h.nodes.iter().enumerate() {
             if !all && !h.is_visible(i) {
@@ -358,4 +404,17 @@ pub async fn inspect(device: Option<&str>, mock: Option<&Path>, json: bool, all:
         println!("{indent}{}{flags}{sel}", e.describe());
     }
     Ok(EXIT_PASS)
+}
+
+/// What to do when nothing is connected, for this computer.
+fn no_devices(os: &str) -> String {
+    let mut out = String::from("No devices. How to connect one:\n");
+    for g in orbit_studio::setup::connect_guides(os) {
+        out.push_str(&format!("\n{}\n", g.title));
+        for (i, s) in g.steps.iter().enumerate() {
+            let mark = if g.works { format!("{}.", i + 1) } else { "!".into() };
+            out.push_str(&format!("  {mark} {}\n", s.replace("Press Refresh Devices", "Run `orbit devices` again")));
+        }
+    }
+    out
 }

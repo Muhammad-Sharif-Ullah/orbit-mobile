@@ -7,7 +7,9 @@
 //! Smart waiting (see [`wait`]): element steps poll the hierarchy with a growing interval until
 //! the element is there *and* the screen has settled, instead of sleeping for fixed times.
 
+pub mod dotenv;
 mod exec;
+pub mod perf;
 mod wait;
 
 use std::collections::BTreeMap;
@@ -23,6 +25,17 @@ use tokio_util::sync::CancellationToken;
 
 pub use wait::{SettleConfig, SettleTracker};
 
+/// Which flows to film.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Video {
+    /// Only what a flow films itself (`start_video`).
+    #[default]
+    Off,
+    All,
+    /// Film all, keep the videos of those that did not pass.
+    Failed,
+}
+
 /// Run options shared by every flow in a run.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -34,11 +47,15 @@ pub struct RunConfig {
     /// Where screenshots and logs go. Each job writes under `<dir>/<device>/<job>/`.
     pub artifacts_dir: PathBuf,
     pub screenshot_on_failure: bool,
+    /// Film each flow from its start to its end, next to its screenshots.
+    pub video: Video,
     /// How long teardown may take after a cancel.
     pub teardown_grace: Duration,
     /// Start at this step of the flow (0-based), on the screen as it is: `setup` and the steps
     /// before it do not run, except `set`, which later steps may need.
     pub start_at: usize,
+    /// Read the app's CPU, memory, data and frames about once a second while the flow runs.
+    pub perf: bool,
 }
 
 impl Default for RunConfig {
@@ -49,8 +66,10 @@ impl Default for RunConfig {
             settle: SettleConfig::default(),
             artifacts_dir: PathBuf::from("orbit-artifacts"),
             screenshot_on_failure: true,
+            video: Video::Off,
             teardown_grace: Duration::from_secs(30),
             start_at: 0,
+            perf: false,
         }
     }
 }
@@ -114,6 +133,8 @@ pub struct FlowResult {
     pub steps: Vec<StepRecord>,
     pub metrics: Metrics,
     pub artifacts: Vec<PathBuf>,
+    /// When performance was measured (`RunConfig::perf`).
+    pub perf: Option<perf::PerfSummary>,
 }
 
 /// Everything one job needs.

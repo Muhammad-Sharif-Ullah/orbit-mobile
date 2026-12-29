@@ -154,6 +154,8 @@ impl RunView {
             }
             // Drawn over the live screen (`crate::pointer`), not kept.
             RunEvent::Touch { .. } => {}
+            // Shown by the Performance panel, which keeps its own samples.
+            RunEvent::PerfSample { .. } => {}
             RunEvent::RunFinished { .. } => self.finished = true,
         }
     }

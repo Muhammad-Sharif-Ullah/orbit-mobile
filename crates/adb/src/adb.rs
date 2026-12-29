@@ -248,6 +248,11 @@ impl Adb {
         self.run(&["-s", serial, "push", &local, remote], Duration::from_secs(120)).await.map(|_| ())
     }
 
+    pub async fn pull(&self, serial: &str, remote: &str, local: &Path) -> Result<(), AdbError> {
+        let local = local.to_string_lossy().into_owned();
+        self.run(&["-s", serial, "pull", remote, &local], Duration::from_secs(300)).await.map(|_| ())
+    }
+
     pub async fn install(&self, serial: &str, apk: &Path) -> Result<(), AdbError> {
         let apk = apk.to_string_lossy().into_owned();
         self.run(&["-s", serial, "install", "-r", "-g", &apk], Duration::from_secs(300)).await.map(|_| ())

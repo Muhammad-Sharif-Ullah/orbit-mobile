@@ -180,6 +180,7 @@ impl Shared {
 
 fn synthetic(item: &WorkItem, device: DeviceId, status: FlowStatus, message: String, job: u64) -> FlowResult {
     FlowResult {
+        perf: None,
         job,
         device,
         flow: item.flow.name.clone(),

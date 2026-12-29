@@ -42,6 +42,10 @@ pub enum Icon {
     SideBySide,
     Pin,
     HideKeyboard,
+    Rotate,
+    Camera,
+    Video,
+    StopVideo,
     RunFrom,
     Hand,
     Minimize,
@@ -54,6 +58,19 @@ pub enum Icon {
     Info,
     Code,
     TextSize,
+    Globe,
+    GitHub,
+    LinkedIn,
+    External,
+    User,
+    Scale,
+    Bolt,
+    Heart,
+    Pulse,
+    Cpu,
+    Memory,
+    Transfer,
+    Frames,
 }
 
 const S: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">"##;
@@ -95,6 +112,10 @@ impl Icon {
             Icon::SideBySide => "side-by-side",
             Icon::Pin => "pin",
             Icon::HideKeyboard => "hide-keyboard",
+            Icon::Rotate => "rotate",
+            Icon::Camera => "camera",
+            Icon::Video => "video",
+            Icon::StopVideo => "stop-video",
             Icon::RunFrom => "run-from",
             Icon::Hand => "hand",
             Icon::Minimize => "minimize",
@@ -105,8 +126,21 @@ impl Icon {
             Icon::Drop => "drop",
             Icon::Spark => "spark",
             Icon::Info => "info",
+            Icon::Pulse => "pulse",
+            Icon::Cpu => "cpu",
+            Icon::Memory => "memory",
+            Icon::Transfer => "transfer",
+            Icon::Frames => "frames",
             Icon::Code => "code",
             Icon::TextSize => "text-size",
+            Icon::Globe => "globe",
+            Icon::GitHub => "github",
+            Icon::LinkedIn => "linkedin",
+            Icon::External => "external",
+            Icon::User => "user",
+            Icon::Scale => "scale",
+            Icon::Bolt => "bolt",
+            Icon::Heart => "heart",
         }
     }
 
@@ -172,6 +206,18 @@ impl Icon {
             Icon::HideKeyboard => {
                 r##"<rect x="2" y="4" width="20" height="11" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 11h8M9 19l3 2 3-2"/>"##
             }
+            Icon::Rotate => {
+                r##"<rect x="3" y="9" width="10" height="12" rx="2"/><path d="M8 5h7a5 5 0 0 1 5 5v5"/><path d="m17 12.500 3 3 3-3"/>"##
+            }
+            Icon::Camera => {
+                r##"<path d="M4 7h3.500L9 4.500h6L16.500 7H20a1.500 1.500 0 0 1 1.500 1.500V18a1.500 1.500 0 0 1-1.500 1.500H4A1.500 1.500 0 0 1 2.500 18V8.500A1.500 1.500 0 0 1 4 7z"/><circle cx="12" cy="13" r="3.500"/>"##
+            }
+            Icon::Video => {
+                r##"<rect x="2.500" y="6.500" width="13" height="11" rx="2"/><path d="m15.500 10.500 6-3.500v10l-6-3.500"/>"##
+            }
+            Icon::StopVideo => {
+                r##"<circle cx="12" cy="12" r="9"/><rect x="8.500" y="8.500" width="7" height="7" rx="1" fill="#000"/>"##
+            }
             Icon::RunFrom => r##"<path d="M5 4v16"/><path d="M10 5v14l10-7z" fill="#000"/>"##,
             Icon::Hand => {
                 r##"<path d="M9 11V5a2 2 0 0 1 4 0v5l5 1.2a2 2 0 0 1 1.5 2.2L18.6 19a3 3 0 0 1-3 2.5h-3.2a3 3 0 0 1-2.3-1.1L5.5 15a1.8 1.8 0 0 1 2.6-2.4L9 13.4z"/>"##
@@ -179,7 +225,7 @@ impl Icon {
             Icon::Minimize => r##"<path d="M6 12h12"/>"##,
             Icon::Maximize => r##"<rect x="6" y="6" width="12" height="12" rx="1.5"/>"##,
             Icon::Settings => {
-                r##"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>"##
+                r##"<circle cx="12" cy="12" r="3"/><path d="M19.400 15a1.650 1.650 0 0 0 .330 1.820l.060.060a2 2 0 1 1-2.830 2.830l-.060-.060a1.650 1.650 0 0 0-1.820-.330 1.650 1.650 0 0 0-1 1.510V21a2 2 0 1 1-4 0v-.090A1.650 1.650 0 0 0 9 19.400a1.650 1.650 0 0 0-1.820.330l-.060.060a2 2 0 1 1-2.830-2.830l.060-.060A1.650 1.650 0 0 0 4.680 15a1.650 1.650 0 0 0-1.510-1H3a2 2 0 1 1 0-4h.090A1.650 1.650 0 0 0 4.600 9a1.650 1.650 0 0 0-.330-1.820l-.060-.060a2 2 0 1 1 2.830-2.830l.060.060A1.650 1.650 0 0 0 9 4.680a1.650 1.650 0 0 0 1-1.510V3a2 2 0 1 1 4 0v.090a1.650 1.650 0 0 0 1 1.510 1.650 1.650 0 0 0 1.820-.330l.060-.060a2 2 0 1 1 2.830 2.830l-.060.060A1.650 1.650 0 0 0 19.320 9a1.650 1.650 0 0 0 1.510 1H21a2 2 0 1 1 0 4h-.090a1.650 1.650 0 0 0-1.510 1z"/>"##
             }
             Icon::Theme => r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="#000"/>"##,
             Icon::Window => r##"<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/>"##,
@@ -188,13 +234,42 @@ impl Icon {
                 r##"<path d="M11 4l1.8 5.2L18 11l-5.2 1.8L11 18l-1.8-5.2L4 11l5.2-1.8z"/><path d="M19 16v4M17 18h4"/>"##
             }
             Icon::Info => r##"<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>"##,
+            Icon::Cpu => {
+                r##"<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.500" y="9.500" width="5" height="5" rx="1"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>"##
+            }
+            Icon::Memory => {
+                r##"<rect x="2" y="7" width="20" height="10" rx="2"/><path d="M6 11v2M10 11v2M14 11v2M18 11v2M6 17v3M10 17v3M14 17v3M18 17v3"/>"##
+            }
+            Icon::Transfer => r##"<path d="M7 4v16M7 4 3 8M7 4l4 4M17 20V4M17 20l-4-4M17 20l4-4"/>"##,
+            Icon::Frames => {
+                r##"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>"##
+            }
+            Icon::Pulse => r##"<path d="M3 12h4l3-7 4 14 3-7h4"/>"##,
             Icon::Code => r##"<path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>"##,
+            Icon::Globe => {
+                r##"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3.500 3.500 3.500 14.500 0 18M12 3c-3.500 3.500-3.500 14.500 0 18"/>"##
+            }
+            Icon::GitHub => {
+                r##"<path d="M9 19c-4 1.300-4-2-6-2.500M15 21v-3.500c0-1 .100-1.400-.500-2 2.800-.300 5.500-1.400 5.500-6a4.600 4.600 0 0 0-1.300-3.200 4.200 4.200 0 0 0-.100-3.200s-1.100-.300-3.500 1.300a12 12 0 0 0-6.200 0C6.500 2.800 5.400 3.100 5.400 3.100a4.200 4.200 0 0 0-.100 3.200A4.600 4.600 0 0 0 4 9.500c0 4.600 2.700 5.700 5.500 6-.600.600-.600 1.200-.500 2V21"/>"##
+            }
+            Icon::External => {
+                r##"<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>"##
+            }
+            Icon::User => r##"<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.600-6 8-6s8 2 8 6"/>"##,
+            Icon::Scale => r##"<path d="M12 4v16M8 20h8M5 7h14M5 7l-3 6a3 3 0 0 0 6 0zM19 7l-3 6a3 3 0 0 0 6 0z"/>"##,
+            Icon::Bolt => r##"<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>"##,
+            Icon::Heart => {
+                r##"<path d="M12 20s-8-4.600-8-10.500A4.500 4.500 0 0 1 12 6.700 4.500 4.500 0 0 1 20 9.500C20 15.400 12 20 12 20z"/>"##
+            }
+            Icon::LinkedIn => {
+                r##"<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 10.500V17M8 7.500h.010M12 17v-6.500M12 13.500a2.750 2.750 0 0 1 5.500 0V17"/>"##
+            }
             Icon::TextSize => r##"<path d="M3 18 8 6l5 12M4.800 14h6.400M15 18l3-7 3 7M16 16h4"/>"##,
             Icon::Project => r##"<path d="M3 7l9-4 9 4-9 4z"/><path d="M3 12l9 4 9-4"/><path d="M3 17l9 4 9-4"/>"##,
         }
     }
 
-    const ALL: [Icon; 46] = [
+    const ALL: [Icon; 63] = [
         Icon::Home,
         Icon::Files,
         Icon::Devices,
@@ -229,6 +304,10 @@ impl Icon {
         Icon::SideBySide,
         Icon::Pin,
         Icon::HideKeyboard,
+        Icon::Rotate,
+        Icon::Camera,
+        Icon::Video,
+        Icon::StopVideo,
         Icon::RunFrom,
         Icon::Hand,
         Icon::Minimize,
@@ -241,6 +320,19 @@ impl Icon {
         Icon::Info,
         Icon::Code,
         Icon::TextSize,
+        Icon::Pulse,
+        Icon::Globe,
+        Icon::GitHub,
+        Icon::LinkedIn,
+        Icon::External,
+        Icon::User,
+        Icon::Scale,
+        Icon::Bolt,
+        Icon::Heart,
+        Icon::Cpu,
+        Icon::Memory,
+        Icon::Transfer,
+        Icon::Frames,
     ];
 
     fn path(self) -> String {

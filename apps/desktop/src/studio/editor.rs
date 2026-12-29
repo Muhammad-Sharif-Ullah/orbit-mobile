@@ -617,6 +617,19 @@ impl Studio {
         self.editor_focus.focus(window, cx);
         self.suggestions = None;
         let p = self.editor_pos(ev.position);
+        // ⌘-click (Ctrl-click on Windows and Linux) on a `run:` line opens that sub-flow.
+        if ev.modifiers.platform || ev.modifiers.control {
+            let line = self.buf.text().lines().nth(p.line).unwrap_or_default().to_string();
+            if let Some(file) = orbit_studio::subflow::run_target(&line, self.doc.path()) {
+                if file.is_file() {
+                    self.open_path(file, cx);
+                } else {
+                    self.status = format!("{} does not exist: check the path after `run:`", file.display());
+                }
+                cx.notify();
+                return;
+            }
+        }
         match ev.click_count {
             2 => self.buf.select_word(p),
             n if n >= 3 => self.buf.select_line(p.line),
@@ -707,20 +720,8 @@ impl Studio {
         let typed = !cmd && (key == "backspace" || key_char.is_some()) && !matches!(key, "enter" | "tab" | "escape");
         let mv = |s: &mut Self, mv: Move| s.buf.move_cursor(mv, shift);
         match key {
-            "s" if cmd => {
-                self.save(cx);
-                return true;
-            }
-            "r" if cmd && shift => {
-                if let Some(i) = self.selected_step {
-                    self.run_from(i, cx);
-                }
-                return true;
-            }
-            "r" if cmd => {
-                self.run_flow(false, cx);
-                return true;
-            }
+            // The window's: ⇧⌘S is not ⌘S.
+            _ if cmd && orbit_studio::shortcuts::find(key, shift, alt).is_some() => return false,
             "z" if cmd && shift => edited = self.buf.redo(),
             "z" | "y" if cmd => edited = if key == "y" { self.buf.redo() } else { self.buf.undo() },
             "a" if cmd => self.buf.select_all(),
@@ -866,6 +867,13 @@ impl Studio {
 
     /// Problems in the flow (0-based line, message, error?) and one status slot per step.
     pub(super) fn check_doc(&mut self) {
+        // An env file is plain text, not a flow: nothing to check.
+        if orbit_studio::files::is_env_file(self.doc.path()) {
+            self.diagnostics.clear();
+            self.step_status.clear();
+            self.times.reset(0);
+            return;
+        }
         let parsed = orbit_flow::parse_flow(&self.doc.text(), self.doc.path());
         self.diagnostics = parsed
             .diagnostics

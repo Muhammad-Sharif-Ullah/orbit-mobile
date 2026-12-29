@@ -19,15 +19,22 @@
 //   GET /keyboard?app=                -> "true"/"false"
 //   GET /hidekeyboard?app=            close the keyboard: its Hide/Done key, else a tap on an
 //                                     empty spot above it (never on a control)
+//   GET /rotate                       turn the screen: upright to its side, and back
 //   GET /screenshot                   -> base64 PNG of the screen (real devices; simctl on simulators)
 //   GET /frame?w=<max px>&q=<0-100>   -> base64 JPEG of the screen, scaled down (live preview)
+//   GET /film/start                   film the screen: pictures joined into an MP4
+//   GET /film/stop                    -> size of the finished video in bytes
+//   GET /film/part?from=&count=       -> base64 of a piece of it
+//   GET /film/drop                    forget it
 //   GET /launch?app=&args=<base64 of NUL-separated arguments>   (re)start an app and wait for it
 //   GET /terminate?app=               stop an app if it runs
 //   GET /quit
 // Errors answer 500 with a one-line message.
 
+import AVFoundation
 import Foundation
 import Network
+import CoreLocation
 import XCTest
 
 final class OrbitRunner: XCTestCase {
@@ -40,6 +47,9 @@ final class OrbitRunner: XCTestCase {
         // If Orbit is killed outright it cannot say /quit: end after this long without requests.
         let idle = TimeInterval(env["ORBIT_IDLE_SECS"] ?? "") ?? 300
         let host = env["ORBIT_HOST"].flatMap { $0.isEmpty ? nil : $0 } ?? "127.0.0.1"
+        if env["ORBIT_IOS_WAIT_IDLE"] != "1" {
+            OrbitRunner.skipIdleWait()
+        }
         let server = try Server(host: host, port: port)
         server.start()
         print("ORBIT_IOS_READY \(portText)")
@@ -55,6 +65,29 @@ final class OrbitRunner: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
         }
     }
+
+    /// Before each read of the screen and each touch, XCTest waits until the app is idle: no
+    /// animation and a quiet main loop. An app that keeps drawing (Flutter, a spinner, a moving
+    /// banner) is never idle, so every call waits for XCTest's timeout, about 3 s. Orbit checks
+    /// itself that the screen has settled, so the wait is switched off here (as WebDriverAgent
+    /// does). `ORBIT_IOS_WAIT_IDLE=1` keeps it. Private methods: if a later Xcode renames them,
+    /// nothing is changed and only the speed is lost.
+    static func skipIdleWait() {
+        guard let process = NSClassFromString("XCUIApplicationProcess") else { return }
+        var skipped: [String] = []
+        let two: @convention(block) (AnyObject, Bool, Bool) -> Void = { _, _, _ in }
+        let three: @convention(block) (AnyObject, Bool, AnyObject?, Bool) -> Void = { _, _, _, _ in }
+        let blocks: [(String, Any)] = [
+            ("waitForQuiescenceIncludingAnimationsIdle:isPreEvent:", two),
+            ("waitForQuiescenceIncludingAnimationsIdle:usingActivity:isPreEvent:", three),
+        ]
+        for (name, block) in blocks {
+            guard let m = class_getInstanceMethod(process, NSSelectorFromString(name)) else { continue }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+            skipped.append(name)
+        }
+        print("ORBIT_IOS_IDLE_WAIT_OFF: \(skipped.joined(separator: ", "))")
+    }
 }
 
 final class Server {
@@ -67,6 +100,7 @@ final class Server {
     private var pending: [(String, [String: String], (Int, String) -> Void)] = []
     private let lock = NSLock()
     var done = false
+    private var film: Film?
 
     init(host: String, port: NWEndpoint.Port) throws {
         let params = NWParameters.tcp
@@ -177,8 +211,10 @@ final class Server {
                     let owner = XCUIApplication(bundleIdentifier: host)
                     // Asking an app that is not in front for its alerts is slow.
                     guard host == "com.apple.springboard" || owner.state == .runningForeground else { continue }
-                    let alert = owner.alerts.firstMatch
-                    if alert.exists, let alertSnap = try? alert.snapshot() {
+                    // One snapshot, searched here. `owner.alerts.firstMatch.exists` asks every
+                    // element for its type, and on an iPad SpringBoard holds elements of the
+                    // pointer service that never answer: about 2.7 s per read.
+                    if let hostSnap = try? owner.snapshot(), let alertSnap = Server.firstAlert(hostSnap) {
                         Server.node(&out, alertSnap, index: 1, bundle: host, depth: 0)
                         break
                     }
@@ -221,11 +257,28 @@ final class Server {
             case "back":
                 // iOS has no back key: use the navigation bar's back button, like a person would.
                 // Right after a tap the new screen may still be sliding in: wait for its bar.
-                let button = app(q).navigationBars.firstMatch.buttons.firstMatch
-                guard button.waitForExistence(timeout: 3) else {
-                    throw Failure(description: "there is no back button on this screen")
+                let a = app(q)
+                let bar = a.navigationBars.firstMatch.buttons.firstMatch
+                // Apps that draw their own bar (Flutter, React Native): a button near the top
+                // whose id or label says back.
+                let says = NSPredicate(format: "identifier CONTAINS[c] 'back' OR label CONTAINS[c] 'back'")
+                let top = a.frame.height * 0.25
+                let own = { a.buttons.matching(says).allElementsBoundByIndex.first(where: { $0.isHittable && $0.frame.minY < top }) }
+                // Look now, then once more after the new screen has had time to slide in.
+                for wait in [0.0, 1.5] {
+                    if bar.waitForExistence(timeout: wait) {
+                        bar.tap()
+                        return ""
+                    }
+                    if let button = own() {
+                        button.tap()
+                        return ""
+                    }
                 }
-                button.tap()
+                // Otherwise the swipe from the left edge that goes back in most iOS apps.
+                let from = a.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+                let to = a.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+                from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0)
             case "enter":
                 app(q).typeText("\n")
             case "delete":
@@ -273,6 +326,29 @@ final class Server {
                 }
             }
             throw Failure(description: "the keyboard could not be hidden: it has no Hide or Done key and tapping outside the field did not close it; close it in the flow (e.g. `key: enter`)")
+        case "/rotate":
+            let now = XCUIDevice.shared.orientation
+            // Lying flat says nothing about the screen: then the picture tells.
+            let picture = XCUIScreen.main.screenshot().image.size
+            let onSide = now.isLandscape || (!now.isPortrait && picture.width > picture.height)
+            XCUIDevice.shared.orientation = onSide ? .portrait : .landscapeLeft
+            return ""
+        case "/open":
+            guard let raw = q["url"], let url = URL(string: raw), url.scheme != nil else {
+                throw Failure(description: "open_link needs a full link with its scheme, like https://example.com or myapp://home")
+            }
+            XCUIDevice.shared.system.open(url)
+            return ""
+        case "/location":
+            if let lat = Double(q["lat"] ?? ""), let lon = Double(q["lon"] ?? "") {
+                XCUIDevice.shared.location = XCUILocation(location: CLLocation(latitude: lat, longitude: lon))
+            } else {
+                XCUIDevice.shared.location = nil
+            }
+            return ""
+        case "/appearance":
+            XCUIDevice.shared.appearance = q["dark"] == "1" ? .dark : .light
+            return ""
         case "/screenshot":
             return XCUIScreen.main.screenshot().pngRepresentation.base64EncodedString()
         case "/frame":
@@ -294,6 +370,23 @@ final class Server {
                 throw Failure(description: "the screen could not be encoded")
             }
             return jpeg.base64EncodedString()
+        case "/film/start":
+            guard film == nil else { throw Failure(description: "the screen is being filmed already; stop that first") }
+            film = try Film()
+            return ""
+        case "/film/stop":
+            guard let film else { throw Failure(description: "nothing is being filmed") }
+            return String(try film.finish())
+        case "/film/part":
+            guard let film else { throw Failure(description: "there is no video") }
+            let file = try FileHandle(forReadingFrom: film.url)
+            defer { try? file.close() }
+            try file.seek(toOffset: UInt64(try num(q, "from")))
+            return (try file.read(upToCount: Int(try num(q, "count"))) ?? Data()).base64EncodedString()
+        case "/film/drop":
+            film?.drop()
+            film = nil
+            return ""
         case "/launch":
             let a = app(q)
             var args: [String] = []
@@ -401,6 +494,18 @@ final class Server {
         return (o.value(forKey: key) as? Bool) ?? false
     }
 
+    /// The first alert in a snapshot, near the top first (alerts sit a few levels down).
+    static func firstAlert(_ root: XCUIElementSnapshot) -> XCUIElementSnapshot? {
+        var level = [root]
+        for _ in 0..<8 where !level.isEmpty {
+            if let hit = level.first(where: { $0.elementType == .alert }) {
+                return hit
+            }
+            level = level.flatMap { $0.children }
+        }
+        return nil
+    }
+
     static func node(_ out: inout String, _ s: XCUIElementSnapshot, index: Int, bundle: String, depth: Int) {
         let type = typeName(s.elementType)
         let value = (s.value as? String) ?? ""
@@ -429,5 +534,126 @@ final class Server {
             node(&out, c, index: i, bundle: bundle, depth: depth + 1)
         }
         out += "</node>"
+    }
+}
+
+/// A video of the screen made of screenshots: about four a second, with a short rest between
+/// them so that requests get their turn.
+final class Film {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-\(UUID().uuidString).mp4")
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let size: CGSize
+    private let began = Date()
+    private let lock = NSLock()
+    private var stopping = false
+    private var ended = false
+    private var finished = false
+
+    init() throws {
+        let first = XCUIScreen.main.screenshot().image
+        let px = CGSize(width: first.size.width * first.scale, height: first.size.height * first.scale)
+        // The encoder wants even sizes.
+        let ratio = min(1, 1280 / max(px.width, px.height))
+        size = CGSize(width: (px.width * ratio / 2).rounded() * 2, height: (px.height * ratio / 2).rounded() * 2)
+        writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: Int(size.width),
+            AVVideoHeightKey: Int(size.height),
+        ])
+        input.expectsMediaDataInRealTime = true
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(size.width),
+            kCVPixelBufferHeightKey as String: Int(size.height),
+        ])
+        writer.add(input)
+        guard writer.startWriting() else {
+            throw Server.Failure(description: "the video cannot be written: \(writer.error?.localizedDescription ?? "unknown")")
+        }
+        writer.startSession(atSourceTime: .zero)
+        add(first)
+        Thread.detachNewThread { [self] in
+            while !flag({ stopping }) {
+                autoreleasepool { add(XCUIScreen.main.screenshot().image) }
+                Thread.sleep(forTimeInterval: 0.08)
+            }
+            lock.lock()
+            ended = true
+            lock.unlock()
+        }
+    }
+
+    private func flag(_ read: () -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return read()
+    }
+
+    /// Append a picture at the present time, fitted into the video (the screen may have turned).
+    private func add(_ image: UIImage) {
+        guard input.isReadyForMoreMediaData, let pool = adaptor.pixelBufferPool else { return }
+        var made: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &made)
+        guard let buffer = made else { return }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let g = CGContext(
+            data: CVPixelBufferGetBaseAddress(buffer), width: Int(size.width), height: Int(size.height),
+            bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) {
+            g.setFillColor(UIColor.black.cgColor)
+            g.fill(CGRect(origin: .zero, size: size))
+            // UIKit draws from the top.
+            g.translateBy(x: 0, y: size.height)
+            g.scaleBy(x: 1, y: -1)
+            let fit = min(size.width / image.size.width, size.height / image.size.height)
+            let shown = CGSize(width: image.size.width * fit, height: image.size.height * fit)
+            UIGraphicsPushContext(g)
+            image.draw(in: CGRect(
+                x: (size.width - shown.width) / 2, y: (size.height - shown.height) / 2,
+                width: shown.width, height: shown.height))
+            UIGraphicsPopContext()
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        adaptor.append(buffer, withPresentationTime: CMTime(seconds: Date().timeIntervalSince(began), preferredTimescale: 600))
+    }
+
+    private func stop() {
+        lock.lock()
+        stopping = true
+        lock.unlock()
+        let limit = Date().addingTimeInterval(5)
+        while !flag({ ended }) && Date() < limit {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    /// End the video and return its size in bytes. Asking again is fine.
+    func finish() throws -> Int {
+        if !finished {
+            finished = true
+            stop()
+            input.markAsFinished()
+            writer.endSession(atSourceTime: CMTime(seconds: Date().timeIntervalSince(began), preferredTimescale: 600))
+            let written = DispatchSemaphore(value: 0)
+            writer.finishWriting { written.signal() }
+            _ = written.wait(timeout: .now() + 20)
+        }
+        guard writer.status == .completed else {
+            throw Server.Failure(description: "the video could not be finished: \(writer.error?.localizedDescription ?? "unknown"); film again")
+        }
+        return (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+    }
+
+    func drop() {
+        if !finished {
+            stop()
+            writer.cancelWriting()
+        }
+        try? FileManager.default.removeItem(at: url)
     }
 }

@@ -36,7 +36,7 @@ tokio-util = { version = "0.7.20", default-features = false }
 roxmltree = "0.21.2"
 regex-lite = "0.1.9"
 saphyr = "0.4.1"
-rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_module", "no_custom_syntax", "no_time"] }
+rhai = { version = "1.27", default-features = false, features = ["std", "sync", "no_module", "no_custom_syntax", "no_time", "only_i64"] }
 csv = "1.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,13 +54,22 @@ expect_used = "deny"
 panic = "deny"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
 
-# For the opt-level comparison in docs/SIZE.md.
+# Every picture of an Android screen goes through these: speed matters more than their size.
+[profile.release.package]
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+simd-adler32 = { opt-level = 3 }
+crc32fast = { opt-level = 3 }
+image = { opt-level = "s" }
+
+# To compare speed and size with the release build.
 [profile.release-o3]
 inherits = "release"
 opt-level = 3

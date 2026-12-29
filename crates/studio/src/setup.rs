@@ -194,6 +194,77 @@ pub fn android_steps(status: &DeviceStatus) -> Vec<SetupStep> {
     steps
 }
 
+/// How to connect one kind of device to this computer, before Orbit can see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectGuide {
+    pub title: &'static str,
+    /// False: it cannot be used on this computer; the steps say what to do instead.
+    pub works: bool,
+    pub steps: &'static [&'static str],
+}
+
+/// The guides for a computer running `os` (as in `std::env::consts::OS`).
+pub fn connect_guides(os: &str) -> Vec<ConnectGuide> {
+    let android: &[&str] = match os {
+        "windows" => &[
+            "Install adb, Google's tool for Android: open Terminal and run `winget install Google.PlatformTools`, then start Orbit again.",
+            "On the phone, open Settings › About phone and tap Build number 7 times.",
+            "Open Settings › System › Developer options and turn on USB debugging.",
+            "Connect the cable and unlock the phone. When it asks \"Allow USB debugging?\", tap Allow.",
+            "Press Refresh Devices. Not listed? Install the USB driver of the phone's maker.",
+        ],
+        "macos" => &[
+            "Install adb, Google's tool for Android: open Terminal and run `brew install android-platform-tools` (not needed with Android Studio).",
+            "On the phone, open Settings › About phone and tap Build number 7 times.",
+            "Open Settings › System › Developer options and turn on USB debugging.",
+            "Connect the cable and unlock the phone. When it asks \"Allow USB debugging?\", tap Allow.",
+            "Press Refresh Devices.",
+        ],
+        _ => &[
+            "Install adb, Google's tool for Android, with your package manager (Debian and Ubuntu: `sudo apt install adb`).",
+            "On the phone, open Settings › About phone and tap Build number 7 times.",
+            "Open Settings › System › Developer options and turn on USB debugging.",
+            "Connect the cable and unlock the phone. When it asks \"Allow USB debugging?\", tap Allow.",
+            "Press Refresh Devices.",
+        ],
+    };
+    let mut guides = vec![ConnectGuide { title: "Android phone or tablet", works: true, steps: android }];
+    if os == "macos" {
+        guides.insert(
+            0,
+            ConnectGuide {
+                title: "iPhone or iPad",
+                works: true,
+                steps: &[
+                    "Install Xcode from the App Store and open it once.",
+                    "Connect the iPhone or iPad with a cable and unlock it.",
+                    "When it asks \"Trust This Computer?\", tap Trust and enter its passcode.",
+                    "Press Refresh Devices and choose the device. Orbit then shows the steps that are left, one at a time.",
+                ],
+            },
+        );
+        guides.push(ConnectGuide {
+            title: "iPhone or iPad simulator",
+            works: true,
+            steps: &["In Xcode, choose Open Developer Tool › Simulator and start a device.", "Press Refresh Devices."],
+        });
+    } else {
+        guides.push(ConnectGuide {
+            title: "iPhone or iPad",
+            works: false,
+            steps: &[
+                "Orbit cannot use an iPhone or iPad on this computer yet, even when its files are shown: use a Mac with Xcode for now.",
+            ],
+        });
+    }
+    guides.push(ConnectGuide {
+        title: "Android emulator",
+        works: true,
+        steps: &["In Android Studio, open Device Manager and start a device.", "Press Refresh Devices."],
+    });
+    guides
+}
+
 /// What the desktop shows when a device that is set up cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupGuide {
@@ -225,6 +296,17 @@ pub fn guide(error: &str) -> Option<SetupGuide> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_computer_gets_the_steps_that_work_on_it() {
+        let iphone = |os| connect_guides(os).into_iter().find(|g| g.title == "iPhone or iPad").unwrap();
+        assert!(iphone("macos").works && iphone("macos").steps.iter().any(|s| s.contains("Trust")));
+        for os in ["windows", "linux"] {
+            assert!(!iphone(os).works);
+            assert!(connect_guides(os).iter().all(|g| !g.title.contains("simulator")), "{os}");
+        }
+        assert!(connect_guides("windows")[0].steps[0].contains("winget"));
+    }
 
     const BUSY: &str = "uiautomator dump failed 3 times with no output: another tool is using this device";
 

@@ -72,11 +72,19 @@ enum Command {
         /// Include invisible and uninteresting elements.
         #[arg(long)]
         all: bool,
+        /// List only what a person can tap or read but a flow cannot find by ID or label,
+        /// as text for the app's developers.
+        #[arg(long, conflicts_with_all = ["json", "all"])]
+        missing_labels: bool,
     },
     /// Print the JSON Schema for flow files (for editor autocompletion).
     Schema,
     /// Print shell completions.
     Completions { shell: clap_complete::Shell },
+    /// Install the newest orbit from the internet, or say that this one is up to date.
+    Update,
+    /// Remove this orbit program, and the line its installer added to PATH.
+    Uninstall,
     /// Write man pages into a directory.
     Man {
         #[arg(default_value = ".")]
@@ -110,8 +118,10 @@ fn run(cli: Cli, ui: Ui) -> anyhow::Result<u8> {
         Command::Devices { json, health } => runtime()?.block_on(devices::devices(json, health, ui)),
         Command::Doctor => runtime()?.block_on(devices::doctor(ui)),
         Command::Bench(args) => runtime()?.block_on(bench::bench(*args, ui)),
-        Command::Inspect { device, mock, json, all } => {
-            runtime()?.block_on(devices::inspect(device.as_deref(), mock.as_deref(), json, all, ui))
+        Command::Inspect { device, mock, json, all, missing_labels } => {
+            let what =
+                if missing_labels { devices::Show::MissingLabels } else { devices::Show::Elements { json, all } };
+            runtime()?.block_on(devices::inspect(device.as_deref(), mock.as_deref(), what, ui))
         }
         Command::Validate { paths, json, strict } => Ok(validate(&paths, json, strict, ui)),
         Command::Schema => {
@@ -122,6 +132,8 @@ fn run(cli: Cli, ui: Ui) -> anyhow::Result<u8> {
             clap_complete::generate(shell, &mut Cli::command(), "orbit", &mut std::io::stdout());
             Ok(EXIT_PASS)
         }
+        Command::Update => runtime()?.block_on(update()),
+        Command::Uninstall => runtime()?.block_on(uninstall()),
         Command::Man { dir } => {
             std::fs::create_dir_all(&dir)?;
             clap_mangen::generate_to(Cli::command(), &dir)?;
@@ -171,4 +183,43 @@ fn validate(paths: &[PathBuf], json: bool, strict: bool, ui: Ui) -> u8 {
         }
     }
     if failed { EXIT_USAGE } else { EXIT_PASS }
+}
+
+/// Run the installer for this computer: it checks the newest version and updates if needed.
+async fn update() -> anyhow::Result<u8> {
+    let windows = std::env::consts::OS == "windows";
+    let line = orbit_studio::cli_setup::install_command(std::env::consts::OS);
+    let mut cmd = if windows {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", line]);
+        c
+    } else {
+        // Downloaded first: `curl | sh` would call a failed download a success.
+        let url = line.split_whitespace().find(|w| w.starts_with("https://")).unwrap_or_default();
+        let script = format!(
+            "f=$(mktemp) && trap 'rm -f \"$f\"' EXIT && curl -fsSL --max-time 60 {url} -o \"$f\" \
+             || {{ echo 'orbit update: cannot download the installer; check the internet connection, or see https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases' >&2; exit 1; }}; sh \"$f\""
+        );
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", &script]);
+        c
+    };
+    cmd.kill_on_drop(true);
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(600), cmd.status()).await {
+        Ok(s) => s.map_err(|e| anyhow::anyhow!("cannot start the installer: {e}; run it by hand: {line}"))?,
+        Err(_) => {
+            anyhow::bail!("the update took longer than 10 minutes; check the internet connection and run: orbit update")
+        }
+    };
+    Ok(if status.success() { EXIT_PASS } else { 1 })
+}
+
+async fn uninstall() -> anyhow::Result<u8> {
+    let me = std::env::current_exe()?;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+    let done = orbit_studio::cli_setup::uninstall(&me, std::env::consts::OS, std::path::Path::new(&home))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    println!("{done}. Install it again any time: {}", orbit_studio::cli_setup::install_command(std::env::consts::OS));
+    Ok(EXIT_PASS)
 }

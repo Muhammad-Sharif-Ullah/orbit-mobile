@@ -58,15 +58,36 @@ pub const STEP_KEYS: &[&str] = &[
     "set",
     "script",
     "screenshot",
+    "start_video",
+    "stop_video",
     "fail",
     "log",
+    "open_link",
+    "set_location",
+    "appearance",
+    "background",
+    "install",
+    "uninstall",
 ];
 
 /// Keys any step may carry next to its action key.
 pub const OPTION_KEYS: &[&str] = &["timeout", "retries", "optional", "when", "label"];
 
 /// Step keys that may be written as a bare string (`- launch`).
-const BARE_STEPS: &[&str] = &["launch", "stop", "clear_data", "back", "home", "hide_keyboard", "screenshot", "erase"];
+const BARE_STEPS: &[&str] = &[
+    "launch",
+    "stop",
+    "clear_data",
+    "back",
+    "home",
+    "hide_keyboard",
+    "screenshot",
+    "start_video",
+    "stop_video",
+    "erase",
+    "background",
+    "uninstall",
+];
 
 const SELECTOR_KEYS: &[&str] = &[
     "id",
@@ -545,6 +566,8 @@ impl Parser {
             "home" => StepKind::Key(Key::Home),
             "hide_keyboard" => StepKind::HideKeyboard,
             "screenshot" => StepKind::Screenshot(app_arg(self, v, "screenshot")),
+            "start_video" => StepKind::StartVideo(app_arg(self, v, "start_video")),
+            "stop_video" => StepKind::StopVideo,
             "tap" => StepKind::Tap(self.selector(v, true, &[])?.0),
             "double_tap" => StepKind::DoubleTap(self.selector(v, true, &[])?.0),
             "long_press" => {
@@ -594,11 +617,86 @@ impl Parser {
             "script" => StepKind::Script(self.string(v, "script")?),
             "fail" => StepKind::Fail(self.template(v, "fail")?),
             "log" => StepKind::Log(self.template(v, "log")?),
+            "open_link" => StepKind::OpenLink(self.template(v, "open_link")?),
+            "set_location" => self.set_location(v)?,
+            "appearance" => match scalar(v).as_deref() {
+                Some("dark") => StepKind::Appearance(true),
+                Some("light") => StepKind::Appearance(false),
+                _ => {
+                    self.err_hint(v, "unknown appearance", "use dark or light");
+                    return None;
+                }
+            },
+            "background" => {
+                StepKind::Background(if is_null(v) { Duration::from_secs(3) } else { self.duration(v, "background")? })
+            }
+            "install" => self.install(v)?,
+            "uninstall" => StepKind::Uninstall(app_arg(self, v, "uninstall")),
             other => {
                 self.err(step, format!("unknown step `{other}`"));
                 return None;
             }
         })
+    }
+
+    /// `{ lat: 23.81, lon: 90.41 }`, `"23.81, 90.41"` or `off`.
+    fn set_location(&mut self, v: &Node) -> Option<StepKind> {
+        let hint = "write `set_location: { lat: 23.8103, lon: 90.4125 }`, or `set_location: off` for the real position";
+        let in_range = |lat: f64, lon: f64| (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon);
+        let number = |n: &Node| scalar(n).and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite());
+        let at = if let Some(es) = entries(v) {
+            let (mut lat, mut lon) = (None, None);
+            for (k, kn, val) in es {
+                match k.as_str() {
+                    "lat" | "latitude" => lat = number(val),
+                    "lon" | "lng" | "longitude" => lon = number(val),
+                    other => self.unknown_key(kn, other, "set_location", &["lat", "lon"]),
+                }
+            }
+            lat.zip(lon)
+        } else {
+            match scalar(v).as_deref().map(str::trim) {
+                Some("off") => return Some(StepKind::SetLocation(None)),
+                Some(s) => s.split_once(',').and_then(|(a, b)| a.trim().parse().ok().zip(b.trim().parse().ok())),
+                None => None,
+            }
+        };
+        match at {
+            Some((lat, lon)) if in_range(lat, lon) => Some(StepKind::SetLocation(Some((lat, lon)))),
+            Some(_) => {
+                self.err_hint(
+                    v,
+                    "set_location is not on Earth",
+                    "latitude goes from -90 to 90, longitude from -180 to 180",
+                );
+                None
+            }
+            None => {
+                self.err_hint(v, "set_location needs a latitude and a longitude", hint);
+                None
+            }
+        }
+    }
+
+    /// A file for both platforms, or `{ android: app.apk, ios: App.app }`.
+    fn install(&mut self, v: &Node) -> Option<StepKind> {
+        if let Some(es) = entries(v) {
+            let (mut android, mut ios) = (None, None);
+            for (k, kn, val) in es {
+                match k.as_str() {
+                    "android" => android = self.template(val, "install.android"),
+                    "ios" => ios = self.template(val, "install.ios"),
+                    other => self.unknown_key(kn, other, "install", &["android", "ios"]),
+                }
+            }
+            if android.is_none() && ios.is_none() {
+                self.err_hint(v, "install needs a file", "write `install: { android: app.apk, ios: App.app }`");
+                return None;
+            }
+            return Some(StepKind::Install { android, ios });
+        }
+        let file = self.template(v, "install")?;
+        Some(StepKind::Install { android: Some(file.clone()), ios: Some(file) })
     }
 
     fn launch(&mut self, v: &Node) -> Option<StepKind> {
@@ -1205,6 +1303,35 @@ steps:
         assert_eq!((e[0].line, e[0].col), (2, 5));
         assert!(e[0].message.contains("unknown step key `tapp`"), "{}", e[0].message);
         assert_eq!(e[0].hint.as_deref(), Some("did you mean `tap`?"));
+    }
+
+    #[test]
+    fn device_controls_parse_and_bad_values_say_how() {
+        let f = ok(r#"
+steps:
+  - open_link: "myapp://home"
+  - set_location: { lat: 23.81, lon: 90.41 }
+  - set_location: "51.5, -0.12"
+  - set_location: off
+  - appearance: light
+  - background
+  - background: 10s
+  - install: app.apk
+  - install: { android: a.apk, ios: A.app }
+  - uninstall
+"#);
+        let kinds: Vec<&StepKind> = f.steps.iter().map(|s| &s.kind).collect();
+        assert_eq!(kinds[1], &StepKind::SetLocation(Some((23.81, 90.41))));
+        assert_eq!(kinds[2], &StepKind::SetLocation(Some((51.5, -0.12))));
+        assert_eq!(kinds[3], &StepKind::SetLocation(None));
+        assert_eq!(kinds[4], &StepKind::Appearance(false));
+        assert_eq!(kinds[5], &StepKind::Background(Duration::from_secs(3)));
+        assert_eq!(kinds[9], &StepKind::Uninstall(None));
+        let e = errors("steps:\n  - set_location: { lat: 123, lon: 0 }\n  - appearance: dim\n  - set_location: here\n");
+        assert_eq!(e.len(), 3, "{e:#?}");
+        assert!(e[0].hint.as_deref().is_some_and(|h| h.contains("-90 to 90")));
+        assert_eq!(e[1].hint.as_deref(), Some("use dark or light"));
+        assert!(e[2].hint.as_deref().is_some_and(|h| h.contains("set_location: off")));
     }
 
     #[test]

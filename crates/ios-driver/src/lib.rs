@@ -14,20 +14,25 @@
 //! shipped. Coordinates are in points, the unit XCUITest uses; screenshots are in pixels.
 
 mod devicectl;
+mod film;
 mod http;
+pub mod perf;
 mod runner;
 mod setup;
 mod simctl;
 mod simframes;
+mod start_lock;
 mod start_once;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use orbit_core::{DeviceId, DeviceInfo, Hierarchy, Platform, Point};
 use orbit_driver::{
-    Driver, DriverError, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result, SystemAlert,
+    Driver, DriverError, FingerPhase, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result,
+    SystemAlert,
 };
 
 pub use devicectl::{Device, list_devices, open_settings};
@@ -88,20 +93,40 @@ impl Target {
     }
 }
 
-/// Booted simulators, then every real device this Mac knows, ready or not. Either list may be
-/// empty when its tool is missing (no Xcode, or Xcode older than 15 for devices).
-pub async fn list_all_targets() -> Vec<Target> {
-    let mut out: Vec<Target> =
-        list_simulators().await.unwrap_or_default().into_iter().filter(|s| s.booted).map(Target::from).collect();
+/// Booted simulators, then every real device this Mac knows, ready or not, and what to tell the
+/// person when the simulators could not be listed in time. Either list may be empty when its tool
+/// is missing (no Xcode, or Xcode older than 15 for devices).
+pub async fn list_all_targets() -> (Vec<Target>, Option<String>) {
+    let (sims, slow) = match list_simulators().await {
+        Ok(sims) => (sims, None),
+        Err(e) => (Vec::new(), simctl::too_slow(&e)),
+    };
+    let mut out: Vec<Target> = sims.into_iter().filter(|s| s.booted).map(Target::from).collect();
     out.extend(list_devices().await.unwrap_or_default().into_iter().map(Target::from));
-    out
+    (out, slow)
 }
 
 /// The targets of [`list_all_targets`] that can be driven now.
-pub async fn list_targets() -> Vec<Target> {
-    let mut out = list_all_targets().await;
+pub async fn list_targets() -> (Vec<Target>, Option<String>) {
+    let (mut out, slow) = list_all_targets().await;
     out.retain(Target::usable);
-    out
+    (out, slow)
+}
+
+/// Whether macOS reports normal memory pressure (`1`; `2` is a warning, `4` critical).
+fn memory_is_plenty(level: &str) -> bool {
+    level.trim() == "1"
+}
+
+async fn mac_has_memory() -> bool {
+    let out = tokio::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(5), out).await {
+        Ok(Ok(out)) => memory_is_plenty(&String::from_utf8_lossy(&out.stdout)),
+        _ => false,
+    }
 }
 
 /// The tunnel address of `stored` now: as just listed, or the one it had when the listing
@@ -129,6 +154,8 @@ fn still_starting(error: &str) -> bool {
 const ALERT_HOSTS: [&str; 2] = [SPRINGBOARD, "com.apple.SafariViewService"];
 /// Live-preview frames are scaled to this width (pixels).
 const PREVIEW_WIDTH: u32 = 720;
+/// The same for a screen on its side, which is wider than it is high.
+const PREVIEW_WIDTH_ON_SIDE: u32 = 1200;
 const SHORT: Duration = Duration::from_secs(15);
 const LONG: Duration = Duration::from_secs(60);
 /// How long a launched app may take to come to the front, and how often it is asked again.
@@ -148,6 +175,13 @@ pub struct IosDriver {
     app: Arc<std::sync::Mutex<String>>,
     /// Simulators: the fast framebuffer stream for the live preview.
     frames: Arc<tokio::sync::Mutex<FastPreview>>,
+    /// The app was on its side when its tree was last read.
+    on_side: Arc<AtomicBool>,
+    film: film::FilmSlot,
+    /// The simulator takes live touches.
+    touch_ready: Arc<AtomicBool>,
+    /// Orbit set a pretend location, to be removed on close.
+    location_set: Arc<AtomicBool>,
 }
 
 /// State of a simulator's framebuffer stream.
@@ -170,6 +204,10 @@ impl IosDriver {
             runner: Arc::default(),
             app: Arc::new(std::sync::Mutex::new(SPRINGBOARD.to_string())),
             frames: Arc::new(tokio::sync::Mutex::new(FastPreview::default())),
+            on_side: Arc::default(),
+            film: Arc::default(),
+            touch_ready: Arc::default(),
+            location_set: Arc::default(),
         }
     }
 
@@ -330,6 +368,19 @@ fn detect_ios_alert(h: &Hierarchy) -> Option<SystemAlert> {
     Some(SystemAlert { kind: orbit_driver::AlertKind::Permission, text: text.join(" · ") })
 }
 
+/// UIKit's own switch for how long its animations take (1 is normal).
+const ANIMATION_SPEED: &str = "UIAnimationDragCoefficient";
+
+/// The flow's launch arguments, plus UIKit animations ten times faster: a test then waits less
+/// for pages to slide in. A flow that sets the argument itself keeps its value.
+fn simulator_args(args: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = args.to_vec();
+    if !out.iter().any(|(k, _)| k == ANIMATION_SPEED) {
+        out.push((ANIMATION_SPEED.into(), "0.1".into()));
+    }
+    out
+}
+
 /// Bundle ids of running apps from `launchctl list` (`UIKitApplication:<id>[...]`).
 fn running_apps(launchctl: &str) -> Vec<String> {
     let mut out: Vec<String> = launchctl
@@ -395,6 +446,20 @@ impl Driver for IosDriver {
         Ok(Health { responsive: ok, battery_percent: None, screen_on: Some(ok), locked: None, warnings })
     }
 
+    async fn warm_up(&self) -> Result<()> {
+        // A real device's helper takes over its screen, and starting one on a simulator that was
+        // shut down would boot it again: neither is for Orbit to decide.
+        if self.device().is_some() || !self.health().await?.responsive {
+            return Ok(());
+        }
+        // Not asked for: when memory is short the helper is left to end itself (it does after five
+        // minutes without requests), and starts when the simulator is used.
+        if !mac_has_memory().await {
+            return Ok(());
+        }
+        self.helper("warm_up", "/ping", SHORT).await.map(|_| ())
+    }
+
     async fn hierarchy(&self) -> Result<Hierarchy> {
         let started = std::time::Instant::now();
         loop {
@@ -411,7 +476,12 @@ impl Driver for IosDriver {
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                other => return other,
+                other => {
+                    if let Ok(h) = &other {
+                        self.on_side.store(h.screen.width > h.screen.height, Ordering::Relaxed);
+                    }
+                    return other;
+                }
             }
         }
     }
@@ -434,6 +504,24 @@ impl Driver for IosDriver {
         let path =
             format!("/swipe?x1={}&y1={}&x2={}&y2={}&ms={}", from.x, from.y, to.x, to.y, duration.as_millis().max(1));
         self.helper("swipe", &path, SHORT + duration).await.map(|_| ())
+    }
+
+    fn has_finger(&self) -> bool {
+        // On its side, the framebuffer and its touches stay upright.
+        self.touch_ready.load(Ordering::Relaxed) && !self.on_side.load(Ordering::Relaxed)
+    }
+
+    async fn finger(&self, phase: FingerPhase, x: f32, y: f32) -> Result<()> {
+        let what = match phase {
+            FingerPhase::Down => 'D',
+            FingerPhase::Move => 'M',
+            FingerPhase::Up => 'U',
+        };
+        let frames = self.frames.lock().await;
+        if frames.stream.as_ref().is_some_and(|s| s.touch(format!("{what} {x:.5} {y:.5}\n"))) {
+            return Ok(());
+        }
+        Err(self.cmd_err("live touch", "the connection to the simulator's screen ended; try again"))
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -480,6 +568,10 @@ impl Driver for IosDriver {
         self.helper("hide_keyboard", &format!("/hidekeyboard?{}", self.app_query()), LONG).await.map(|_| ())
     }
 
+    async fn rotate(&self) -> Result<()> {
+        self.helper("rotate", "/rotate", LONG).await.map(|_| ())
+    }
+
     async fn screenshot(&self) -> Result<Vec<u8>> {
         if self.device().is_some() {
             let b64 = self.helper("screenshot", "/screenshot", LONG).await?;
@@ -494,15 +586,27 @@ impl Driver for IosDriver {
         png
     }
 
+    async fn film(&self) -> Result<Box<dyn orbit_driver::Film>> {
+        // The helper's way can be tried on a simulator too.
+        if self.device().is_some() || std::env::var_os("ORBIT_IOS_FILM_BY_HELPER").is_some() {
+            return Ok(Box::new(film::helper(self.clone()).await?));
+        }
+        Ok(Box::new(film::simulator(self.clone()).await?))
+    }
+
     async fn preview_frame(&self) -> Result<Frame> {
+        // A simulator's framebuffer is always upright: on its side the picture would not match.
+        let on_side = self.on_side.load(Ordering::Relaxed);
         if self.device().is_none()
+            && !on_side
             && let Some(frame) = self.fast_frame().await
         {
             return Ok(frame);
         }
+        let width = if on_side { PREVIEW_WIDTH_ON_SIDE } else { PREVIEW_WIDTH };
         // The helper's scaled JPEG: ~0.2 s on a simulator, against ~0.45 s for `simctl io
         // screenshot` (a new process and a full-size image each time).
-        let b64 = self.helper("preview_frame", &format!("/frame?w={PREVIEW_WIDTH}&q=70"), SHORT).await?;
+        let b64 = self.helper("preview_frame", &format!("/frame?w={width}&q=70"), SHORT).await?;
         let bytes = orbit_core::base64_decode(&b64).map_err(|e| self.cmd_err("preview_frame", e))?;
         Ok(Frame { bytes, format: FrameFormat::Jpeg })
     }
@@ -534,9 +638,9 @@ impl Driver for IosDriver {
         args.push(self.udid().into());
         args.push(app.into());
         // Launch arguments as `-key value`: iOS reads them into UserDefaults.
-        for (k, v) in &options.args {
+        for (k, v) in simulator_args(&options.args) {
             args.push(format!("-{k}"));
-            args.push(v.clone());
+            args.push(v);
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         // Start the helper before the app (10–20 s the first time): that time must not count
@@ -589,8 +693,126 @@ impl Driver for IosDriver {
         detect_ios_alert(hierarchy)
     }
 
+    async fn open_link(&self, url: &str) -> Result<()> {
+        if url.trim().is_empty() {
+            return Err(DriverError::InvalidInput(
+                "open_link needs a link, like https://example.com or myapp://home".into(),
+            ));
+        }
+        self.helper("open_link", &format!("/open?url={}", http::enc(url)), LONG).await.map(|_| ())
+    }
+
+    async fn set_location(&self, at: Option<(f64, f64)>) -> Result<()> {
+        match at {
+            Some((lat, lon)) => {
+                if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                    return Err(DriverError::InvalidInput(format!(
+                        "location {lat}, {lon} is not on Earth: latitude goes from -90 to 90, longitude from -180 to 180"
+                    )));
+                }
+                self.helper("set_location", &format!("/location?lat={lat}&lon={lon}"), SHORT).await?;
+                self.location_set.store(true, Ordering::SeqCst);
+            }
+            None => {
+                if self.location_set.swap(false, Ordering::SeqCst) {
+                    self.helper("set_location", "/location", SHORT).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_appearance(&self, dark: bool) -> Result<()> {
+        self.helper("appearance", &format!("/appearance?dark={}", u8::from(dark)), SHORT).await.map(|_| ())
+    }
+
+    async fn install_app(&self, file: &std::path::Path) -> Result<()> {
+        if !file.exists() {
+            return Err(DriverError::InvalidInput(format!("{} does not exist: check the path", file.display())));
+        }
+        let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let path = file.to_string_lossy().into_owned();
+        match self.device() {
+            None if ext == "app" => {
+                self.simctl("install", &["install", self.udid(), &path], Duration::from_secs(300)).await.map(|_| ())
+            }
+            None => Err(DriverError::InvalidInput(format!(
+                "{} is not a simulator app: install takes the .app folder Xcode builds for the simulator",
+                file.display()
+            ))),
+            Some(_) if ext == "app" || ext == "ipa" => simctl::xcrun_output(
+                &["devicectl", "device", "install", "app", "--device", self.udid(), &path],
+                Duration::from_secs(600),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| self.cmd_err("install", format!("{e}. Is the app signed for this device?"))),
+            Some(_) => Err(DriverError::InvalidInput(format!(
+                "{} is not an iPhone or iPad app: install takes an .ipa or .app signed for this device",
+                file.display()
+            ))),
+        }
+    }
+
+    async fn uninstall_app(&self, app: &str) -> Result<()> {
+        check_bundle(app)?;
+        match self.device() {
+            None => self.simctl("uninstall", &["uninstall", self.udid(), app], LONG).await.map(|_| ()),
+            Some(_) => simctl::xcrun_output(
+                &["devicectl", "device", "uninstall", "app", "--device", self.udid(), app],
+                Duration::from_secs(120),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| self.cmd_err("uninstall", e)),
+        }
+    }
+
+    async fn app_stats(&self, app: &str) -> Result<orbit_driver::AppStats> {
+        check_bundle(app)?;
+        if self.device().is_some() {
+            return Err(DriverError::Unsupported {
+                op: "performance".into(),
+                detail: "a real iPhone or iPad is measured only by Instruments, which Orbit does not use yet; \
+                         measure on a simulator or an Android device"
+                    .into(),
+            });
+        }
+        let list = self.simctl("performance", &["spawn", self.udid(), "launchctl", "list"], SHORT).await?;
+        let Some(pid) = perf::app_pid(&list, app) else {
+            return Err(
+                self.cmd_err("performance", format!("{app} is not running. Start it (a `launch` step) to measure it"))
+            );
+        };
+        let p = pid.to_string();
+        let ps_args = ["-o", "time=", "-p", &p];
+        let fp_args = ["-p", &p];
+        let net_args = ["-p", &p, "-L", "1", "-x", "-n", "-J", "interface,bytes_in,bytes_out"];
+        let (ps, fp, net) = tokio::join!(
+            simctl::tool_output("ps", &ps_args, SHORT),
+            simctl::tool_output("footprint", &fp_args, SHORT),
+            simctl::tool_output("nettop", &net_args, SHORT),
+        );
+        let mut stats = orbit_driver::AppStats {
+            cpu_time: ps.ok().and_then(|t| perf::cpu_time(&t)).unwrap_or_default(),
+            memory: fp.ok().and_then(|t| perf::footprint(&t)).unwrap_or(0),
+            ..Default::default()
+        };
+        match net.ok().and_then(|t| perf::net_bytes(&t, pid)) {
+            Some((rx, tx)) => {
+                stats.rx = Some(rx);
+                stats.tx = Some(tx);
+            }
+            None => stats.missing.push("network: nettop gave no numbers for the app".into()),
+        }
+        stats.missing.push("frames: a simulator's frames are the Mac's, not a phone's".into());
+        Ok(stats)
+    }
+
     async fn close(&self) -> Result<()> {
+        let _ = self.set_location(None).await;
         self.frames.lock().await.stream = None;
+        film::rescue(self).await;
         if let Some(r) = self.runner.take().await {
             r.stop().await;
         }
@@ -601,6 +823,16 @@ impl Driver for IosDriver {
 impl IosDriver {
     /// Read the screen once.
     async fn read_tree(&self) -> Result<Hierarchy> {
+        // The app may have sent the person elsewhere (its SETTINGS button opens iOS Settings,
+        // a link opens Safari): XCUITest would still answer with the app's old screen. When it
+        // is no longer in front, read the app that is.
+        let app = self.current_app();
+        if app != SPRINGBOARD {
+            let path = format!("/foreground?candidates={}", http::enc(&app));
+            if self.helper("hierarchy", &path, SHORT).await? != app {
+                self.set_app(SPRINGBOARD);
+            }
+        }
         self.follow_foreground().await?;
         let xml = match self.helper("hierarchy", &format!("/tree?{}", self.app_query()), LONG).await {
             // The followed app quit, crashed or is still starting: read what is in front now.
@@ -661,10 +893,20 @@ impl IosDriver {
                 let started = async {
                     let bin = self.host.simframes().await?;
                     let dev = simctl::developer_dir().await?;
-                    Ok::<_, String>(simframes::Stream::start(bin, self.udid(), &dev, PREVIEW_WIDTH))
+                    Ok::<_, String>(simframes::Stream::start(
+                        bin,
+                        self.udid(),
+                        &dev,
+                        PREVIEW_WIDTH,
+                        Arc::clone(&self.touch_ready),
+                    ))
                 };
                 match started.await {
-                    Ok(stream) => st.stream = Some(stream),
+                    Ok(stream) => {
+                        st.stream = Some(stream);
+                        // A new stream counts from the start.
+                        st.served = 0;
+                    }
                     Err(_) => {
                         st.retry_at = Some(std::time::Instant::now() + Duration::from_secs(300));
                         return None;
@@ -681,10 +923,11 @@ impl IosDriver {
         }
         let latest = rx.borrow().clone();
         match latest {
-            simframes::Latest::Frame(bytes, n) => {
+            simframes::Latest::Frame(p, n) => {
                 let mut st = self.frames.lock().await;
                 st.served = st.served.max(n);
-                Some(Frame { bytes: bytes.as_ref().clone(), format: FrameFormat::Jpeg })
+                let format = FrameFormat::Bgra { width: p.width, height: p.height };
+                Some(Frame { bytes: p.pixels.clone(), format })
             }
             _ => None,
         }
@@ -782,10 +1025,26 @@ mod tests {
     }
 
     #[test]
+    fn animations_are_fast_unless_the_flow_says_otherwise() {
+        let own = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(simulator_args(&[own("a", "1")]), vec![own("a", "1"), own(ANIMATION_SPEED, "0.1")]);
+        assert_eq!(simulator_args(&[own(ANIMATION_SPEED, "1")]), vec![own(ANIMATION_SPEED, "1")]);
+    }
+
+    #[test]
     fn bundle_ids_are_checked() {
         assert!(check_bundle("com.apple.Preferences").is_ok());
         assert!(check_bundle("com.example.my-app").is_ok());
         assert!(check_bundle("com.x; rm -rf /").is_err());
         assert!(check_bundle("").is_err());
+    }
+
+    /// Each helper kept ready takes about 115 MB: worth it only while the Mac has memory to spare.
+    #[test]
+    fn extra_helpers_only_while_memory_is_plenty() {
+        assert!(memory_is_plenty("1\n"));
+        assert!(!memory_is_plenty("2\n"), "warning");
+        assert!(!memory_is_plenty("4\n"), "critical");
+        assert!(!memory_is_plenty(""), "unknown");
     }
 }

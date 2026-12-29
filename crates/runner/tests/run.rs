@@ -43,6 +43,16 @@ async fn run_with(
     flow_src: &str,
     row: Option<orbit_flow::data::Row>,
 ) -> (FlowResult, Vec<RunEvent>, Arc<MockDevice>) {
+    run_cfg(device, dir, flow_src, row, &config(&dir.0)).await
+}
+
+async fn run_cfg(
+    device: MockDevice,
+    dir: &Dir,
+    flow_src: &str,
+    row: Option<orbit_flow::data::Row>,
+    cfg: &RunConfig,
+) -> (FlowResult, Vec<RunEvent>, Arc<MockDevice>) {
     let path = dir.write("flow.yaml", flow_src);
     let set = orbit_flow::load(std::slice::from_ref(&path));
     assert!(!set.has_errors(), "{:#?}", set.diagnostics);
@@ -50,7 +60,7 @@ async fn run_with(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let device = Arc::new(device);
     let job = Job { id: 1, flow, flows: Arc::new(set), row, attempt: 1 };
-    let r = run_job(device.clone(), job, &config(&dir.0), EventSink::new(tx), CancellationToken::new()).await;
+    let r = run_job(device.clone(), job, cfg, EventSink::new(tx), CancellationToken::new()).await;
     let mut events = Vec::new();
     while let Ok(e) = rx.try_recv() {
         events.push(e);
@@ -85,6 +95,36 @@ async fn login_passes_despite_delay_animation_and_clock() {
     assert!(r.metrics.hierarchy_reads >= 4, "{:?}", r.metrics);
     assert!(matches!(events.first(), Some(RunEvent::JobStarted { .. })));
     assert!(matches!(events.last(), Some(RunEvent::JobFinished { status: FlowStatus::Passed, .. })));
+}
+
+/// A phone drops a Back pressed while the page is still changing: wait for the page first.
+#[tokio::test(start_paused = true)]
+async fn back_waits_for_the_page_to_stop_changing() {
+    let mut app = login_app();
+    app.transitions[0].delay = Duration::from_millis(200);
+    let dir = Dir::new("back");
+    let flow = "app: com.example\nsteps:\n  - launch\n  - tap: \"Sign in\"\n  - back\n  - assert: { visible: \"Sign in\", timeout: 2s }\n";
+    let (r, _, _) = run_with(MockDevice::new("mock-1").with_app(app), &dir, flow, None).await;
+    assert_eq!(r.status, FlowStatus::Passed, "{r:#?}");
+}
+
+/// A permission dialog slides up: a tap where it was read in between lands beside its button.
+#[tokio::test(start_paused = true)]
+async fn a_permission_dialog_is_tapped_where_it_ends() {
+    use orbit_core::Bounds;
+    use orbit_mock::build::{el, screen, tap};
+    let mut app = login_app();
+    let id = "com.android.permissioncontroller:id/permission_allow_button";
+    app.screens.insert("ask".into(), screen(vec![el(id, "Allow", "Button", Bounds::new(40, 900, 1040, 1020))]));
+    app.start = "ask".into();
+    app.transitions.push(tap("ask", "Allow", "login"));
+    let dev = MockDevice::new("mock-1")
+        .with_app(app)
+        .with_faults(Faults { dialog_slides_for: Duration::from_millis(450), ..Default::default() });
+    let dir = Dir::new("dialog");
+    let flow = "app: com.example\nsteps:\n  - launch\n  - tap: { id: permission_allow_button }\n  - assert: { visible: \"Sign in\", timeout: 2s }\n";
+    let (r, _, _) = run_with(dev, &dir, flow, None).await;
+    assert_eq!(r.status, FlowStatus::Passed, "{r:#?}");
 }
 
 /// A person fixes the step that failed and goes on from there: the app is not started again.
@@ -263,4 +303,149 @@ async fn read_slower_than_timeout_still_finds_element() {
     let flow = "app: com.example\ndefaults: { timeout: 2s }\nsteps:\n  - launch\n  - tap: { id: username }\n";
     let (r, _, _) = run_with(dev, &dir, flow, None).await;
     assert_eq!(r.status, FlowStatus::Passed, "{r:#?}");
+}
+
+fn videos(r: &orbit_runner::FlowResult) -> Vec<String> {
+    let name = |p: &std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+    r.artifacts.iter().filter(|p| p.extension().is_some_and(|e| e == "mp4") && p.exists()).map(name).collect()
+}
+
+#[tokio::test]
+async fn a_flow_films_parts_into_their_own_files() {
+    let dir = Dir::new("film-parts");
+    let steps = "app: com.example\nsteps:\n  - launch\n  - start_video: sign in\n  - stop_video\n  - start_video\n";
+    let (r, _, _) = run_with(device(), &dir, steps, None).await;
+    assert_eq!(r.status, FlowStatus::Passed, "{:?}", r.message);
+    // The second one is still running at the end of the flow.
+    assert_eq!(videos(&r), ["01-sign_in.mp4", "02-step-4.mp4"]);
+
+    let (r, _, _) = run_with(device(), &dir, "app: com.example\nsteps:\n  - launch\n  - stop_video\n", None).await;
+    assert!(r.message.unwrap().contains("add `start_video`"));
+}
+
+#[tokio::test]
+async fn whole_flows_are_filmed_when_asked() {
+    use orbit_runner::Video;
+    let dir = Dir::new("film-whole");
+    let (good, bad) =
+        ("app: com.example\nsteps:\n  - launch\n", "app: com.example\nsteps:\n  - launch\n  - fail: no\n");
+    for (video, flow, want) in [
+        (Video::Off, good, 0),
+        (Video::All, good, 1),
+        (Video::Failed, good, 0),
+        (Video::Failed, bad, 1),
+        (Video::Failed, "app: com.example\nsteps:\n  - launch\n  - start_video\n  - stop_video\n", 1),
+    ] {
+        let cfg = RunConfig { video, ..config(&dir.0) };
+        let (r, _, _) = run_cfg(device(), &dir, flow, None, &cfg).await;
+        assert_eq!(videos(&r).len(), want, "{video:?} {flow}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn device_controls_reach_the_device_and_background_keeps_the_screen() {
+    let dir = Dir::new("controls");
+    let flow = r#"
+app: com.example
+steps:
+  - launch
+  - tap: { id: username }
+  - type: demo
+  - tap: "Sign in"
+  - assert: { visible: "Home", timeout: 5s }
+  - open_link: "myapp://orders/42"
+  - set_location: { lat: 23.8103, lon: 90.4125 }
+  - set_location: off
+  - appearance: dark
+  - background: 2s
+  - assert: { visible: "Home", timeout: 5s }
+  - install: { android: builds/app.apk }
+  - uninstall: com.example.other
+"#;
+    let (r, _, dev) = run_with(device(), &dir, flow, None).await;
+    assert_eq!(r.status, FlowStatus::Passed, "{:?}", r.message);
+    let acts = dev.actions();
+    assert!(acts.contains(&Action::OpenLink("myapp://orders/42".into())));
+    assert!(acts.contains(&Action::Location(Some((23.8103, 90.4125)))));
+    assert!(acts.contains(&Action::Location(None)));
+    assert!(acts.contains(&Action::Appearance(true)));
+    assert!(acts.contains(&Action::Install(dir.0.join("builds/app.apk"))));
+    assert!(acts.contains(&Action::Uninstall("com.example.other".into())));
+    // Sent away with Home and brought back without a restart: still on Home.
+    let home = acts.iter().position(|a| *a == Action::Key(orbit_driver::Key::Home));
+    assert!(home.is_some_and(|i| matches!(&acts[i + 1], Action::Launch(_))), "{acts:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn install_without_a_file_for_this_platform_says_which_key_to_add() {
+    let dir = Dir::new("install-ios-only");
+    let flow = "app: com.example\nsteps:\n  - launch\n  - install: { ios: App.app }\n";
+    let (r, _, _) = run_with(device(), &dir, flow, None).await;
+    assert_eq!(r.status, FlowStatus::Failed);
+    assert!(r.message.unwrap_or_default().contains("add `android: <file>`"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn performance_is_sampled_and_a_growing_loop_is_a_leak() {
+    let dir = Dir::new("perf");
+    // The simulated phone uses 1 MB more for each tap: two taps a pass grow it 2 MB a pass.
+    // The wait comes first: a pass is measured by the first reading after it, taken once a second,
+    // and that one must not fall between the next pass's two taps.
+    let flow = r#"
+app: com.example
+steps:
+  - launch
+  - repeat:
+      times: 5
+      steps:
+        - wait: 2s
+        - tap: { id: username }
+        - tap: { id: username }
+"#;
+    let cfg = RunConfig { perf: true, ..config(&dir.0) };
+    let (r, events, _) = run_cfg(device(), &dir, flow, None, &cfg).await;
+    assert_eq!(r.status, FlowStatus::Passed, "{:?}", r.message);
+    let p = r.perf.expect("measured");
+    assert!(p.samples.len() >= 8, "{:?}", p.samples);
+    assert!(events.iter().any(|e| matches!(e, RunEvent::PerfSample { .. })));
+    assert!(p.memory_end > p.memory_start && p.bytes_in > 0);
+    assert_eq!(p.leaks.len(), 1, "{:?}", p.leaks);
+    assert_eq!(p.leaks[0].path, "2");
+    assert!(p.missing.iter().any(|m| m.contains("frames")), "{:?}", p.missing);
+    // Without asking, nothing is measured.
+    let (r, _, _) = run_with(device(), &dir, flow, None).await;
+    assert!(r.perf.is_none());
+}
+
+async fn reads_of(name: &str, steps: &str) -> u32 {
+    let dir = Dir::new(name);
+    let flow = format!("app: com.example\nsteps:\n  - launch\n{steps}");
+    let (r, _, _) = run_with(device(), &dir, &flow, None).await;
+    assert_eq!(r.status, FlowStatus::Passed, "{r:#?}");
+    r.metrics.hierarchy_reads
+}
+
+/// On an iPad one read takes 0.2-0.4 s: a screen a step has just confirmed still is not read
+/// again by the next one.
+#[tokio::test(start_paused = true)]
+async fn a_screen_just_confirmed_still_is_not_read_again() {
+    let tap = reads_of("reuse-tap", "  - tap: \"Sign in\"\n").await;
+    let waited = reads_of(
+        "reuse-wait",
+        "  - wait: { visible: \"Sign in\" }\n  - tap: \"Nothing\"\n    when: { visible: \"Nothing\" }\n  - tap: \"Sign in\"\n",
+    )
+    .await;
+    assert_eq!(waited, tap, "the wait's own reads are enough for the condition and the tap");
+}
+
+/// Asking again must look again: rounds of a loop, and a wait that is there to see changes.
+#[tokio::test(start_paused = true)]
+async fn loops_and_waits_read_the_screen_anew() {
+    let once = reads_of("anew-once", "  - wait: { visible: \"Sign in\" }\n").await;
+    let rounds = "  - wait: { visible: \"Sign in\" }\n  - repeat: { times: 3, steps: [ { assert: { visible: \"Sign in\" } } ] }\n";
+    assert_eq!(reads_of("anew-loop", rounds).await, once + 3);
+    let settle = "  - wait: { visible: \"Sign in\" }\n  - wait: { settle: true }\n";
+    assert!(reads_of("anew-settle", settle).await > once);
+    let pause = "  - wait: { visible: \"Sign in\" }\n  - wait: 20ms\n  - assert: { visible: \"Sign in\" }\n";
+    assert!(reads_of("anew-pause", pause).await > once);
 }

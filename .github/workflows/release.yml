@@ -133,6 +133,8 @@ jobs:
             dist/*.dmg
             dist/*-setup.exe
             dist/*.tar.gz
+            dist/install.sh
+            dist/install.ps1
           if-no-files-found: error
 
   publish:

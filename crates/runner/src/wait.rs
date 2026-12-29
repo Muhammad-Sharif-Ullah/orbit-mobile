@@ -26,6 +26,9 @@ pub struct SettleConfig {
     pub poll_max: Duration,
     /// After this long, an unsettled screen is accepted with a warning.
     pub budget: Duration,
+    /// A screen that has not changed since the last action counts as still only this long after
+    /// it: before that, the app may not have handled the touch yet.
+    pub quiet: Duration,
 }
 
 impl Default for SettleConfig {
@@ -34,6 +37,7 @@ impl Default for SettleConfig {
             poll_min: Duration::from_millis(100),
             poll_max: Duration::from_millis(500),
             budget: Duration::from_secs(3),
+            quiet: Duration::from_millis(300),
         }
     }
 }
@@ -45,7 +49,7 @@ impl SettleConfig {
 
     /// Once the element is there, the screen is usually a few frames from still: poll quickly.
     pub fn settle_interval(&self) -> Duration {
-        self.poll_min.max(Duration::from_millis(50))
+        self.poll_min.min(Duration::from_millis(50))
     }
 }
 
@@ -55,6 +59,10 @@ pub struct SettleTracker {
     /// How often each node's text changed while the layout stayed put.
     changes: HashMap<(String, String, Bounds), u8>,
     last: Option<Hierarchy>,
+    /// The screen as it was last read before the latest action.
+    before: Option<Hierarchy>,
+    /// The screen differs from `before`: the app handled the action.
+    reacted: bool,
 }
 
 /// Text changes, at a fixed position, after which a node counts as volatile.
@@ -91,13 +99,28 @@ impl SettleTracker {
         // keeps changing (a clock, a timer) is volatile and ignored.
         let skip = |e: &Element| always_volatile(e) || self.changes.get(&key(e)).is_some_and(|n| *n >= VOLATILE_AFTER);
         let settled = self.last.as_ref().is_some_and(|prev| prev.fingerprint(skip) == h.fingerprint(skip));
+        self.reacted |= self.before.as_ref().is_some_and(|b| b.fingerprint(skip) != h.fingerprint(skip));
         self.last = Some(h.clone());
         settled
     }
 
+    /// The latest snapshot, unless an action came after it.
+    pub fn last(&self) -> Option<&Hierarchy> {
+        self.last.as_ref()
+    }
+
+    /// Whether the screen has changed since the latest action. Until it has, two equal reads may
+    /// both show the old screen: the app may simply not have handled the touch yet.
+    pub fn reacted(&self) -> bool {
+        self.reacted
+    }
+
     /// Forget the last snapshot (after an action, the screen is expected to change).
     pub fn reset(&mut self) {
-        self.last = None;
+        if let Some(h) = self.last.take() {
+            self.before = Some(h);
+        }
+        self.reacted = false;
     }
 
     #[cfg(test)]
@@ -153,6 +176,29 @@ mod tests {
         // A real change elsewhere is still a change.
         assert!(!t.observe(&h(&["Settings", "10:00:05"], 0)));
         assert!(t.observe(&h(&["Settings", "10:00:06"], 0)));
+    }
+
+    #[test]
+    fn it_knows_whether_the_screen_reacted_to_the_action() {
+        let mut t = SettleTracker::default();
+        t.observe(&h(&["Menu"], 0));
+        t.reset();
+        // Two equal reads of the old screen: still, but the tap may not have been handled yet.
+        t.observe(&h(&["Menu"], 0));
+        assert!(t.observe(&h(&["Menu"], 0)));
+        assert!(!t.reacted());
+        t.observe(&h(&["Page"], 0));
+        assert!(t.reacted());
+        // Another action starts over, from the screen it was done on.
+        t.reset();
+        assert!(!t.reacted());
+        t.observe(&h(&["Page"], 0));
+        assert!(!t.reacted());
+        // Two actions without a read between them still compare with the last screen read.
+        t.reset();
+        t.reset();
+        t.observe(&h(&["Page"], 0));
+        assert!(!t.reacted());
     }
 
     #[test]

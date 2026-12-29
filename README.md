@@ -140,6 +140,7 @@ The same test without a window (on Windows write `.\orbit`):
 orbit run tests/login.yaml                        # on the connected device
 orbit run tests/login.yaml --env PASSWORD=secret  # fill in a value the test asks for
 orbit inspect                                     # what is on the screen, and how to name it in a test
+orbit run tests/login.yaml --perf                 # also CPU, memory, data and janky frames
 ```
 
 ## Run it in CI

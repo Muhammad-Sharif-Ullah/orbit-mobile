@@ -393,13 +393,14 @@ impl Studio {
                                 true,
                                 cx.listener(move |s, _: &ClickEvent, _, cx| s.copy_device_id(i, cx)),
                             ))
-                            .child(button(
+                            // As wide for both words, so the buttons of all rows line up.
+                            .child(div().w(px(84.)).flex_none().flex().justify_center().child(button(
                                 SharedString::from(format!("dm-use-{i}")),
                                 if selected { "Selected" } else { "Use" },
                                 if selected { Kind::Ghost } else { Kind::Secondary },
                                 !selected,
                                 cx.listener(move |s, _: &ClickEvent, _, cx| s.select_device(i, cx)),
-                            ))
+                            )))
                             .child(button(
                                 SharedString::from(format!("dm-inspect-{i}")),
                                 "Inspect",
@@ -425,10 +426,10 @@ impl Studio {
                     .text_color(c(MUTED))
                     .when(self.busy > 0, |d| d.child(super::waking::small_orbit("looking")))
                     .child(if self.busy > 0 {
-                    "Looking for devices…"
-                } else {
-                    "No devices. Connect a phone with USB debugging, start an Android emulator or boot an iOS simulator, then Refresh."
-                }),
+                        "Looking for devices…"
+                    } else {
+                        "No devices yet. The steps below show how to connect one."
+                    }),
             );
         }
         let mut page = div()
@@ -453,7 +454,7 @@ impl Studio {
                     )),
             )
             .child(div().text_sm().text_color(c(MUTED)).child(format!(
-                "{} device{} · Android phones and emulators over adb, iPhones, iPads and simulators through Xcode.",
+                "{} device{} found",
                 self.devices.len(),
                 if self.devices.len() == 1 { "" } else { "s" }
             )))
@@ -469,13 +470,25 @@ impl Studio {
                     .child(p.clone()),
             );
         }
-        page = page.child(
-            card("Don't see your device?")
-                .child(div().text_sm().text_color(c(MUTED)).child("Android phone: in Settings › About phone, tap Build number 7 times; then turn on Developer options › USB debugging and connect the cable."))
-                .child(div().text_sm().text_color(c(MUTED)).child("Android emulator: start one from Android Studio › Device Manager."))
-                .child(div().text_sm().text_color(c(MUTED)).child("iOS simulator: open Simulator (Xcode) or run `xcrun simctl boot <name>`."))
-                .child(div().text_sm().text_color(c(MUTED)).child("iPhone or iPad: connect the cable, unlock it and tap Trust; then Refresh Devices. Orbit shows the steps that are left.")),
-        );
+        page = page.child(div().pt_2().font_weight(FontWeight::SEMIBOLD).child("How to connect a device"));
+        for g in orbit_studio::setup::connect_guides(std::env::consts::OS) {
+            let steps = g.steps.iter().enumerate().map(|(i, text)| {
+                let badge = div()
+                    .flex_none()
+                    .size(px(20.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .when(g.works, |d| d.bg(crate::theme::alpha(ACCENT, 0.15)).text_color(c(ACCENT)))
+                    .when(!g.works, |d| d.bg(crate::theme::alpha(WARN, 0.15)).text_color(c(WARN)))
+                    .child(if g.works { (i + 1).to_string() } else { "!".to_string() });
+                let text = div().flex_1().min_w_0().text_sm().text_color(c(MUTED)).child(*text);
+                div().flex().items_start().gap_2().child(badge).child(text)
+            });
+            page = page.child(card(g.title).children(steps));
+        }
         div().id("device-manager").flex_1().min_w_0().overflow_y_scroll().child(page).text_color(c(TEXT))
     }
 }

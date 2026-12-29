@@ -4062,6 +4062,7 @@ dependencies = [
  "orbit-driver",
  "orbit-flow",
  "orbit-mock",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -4084,6 +4085,7 @@ dependencies = [
 name = "orbit-studio"
 version = "0.1.1"
 dependencies = [
+ "image",
  "orbit-adb",
  "orbit-android",
  "orbit-core",

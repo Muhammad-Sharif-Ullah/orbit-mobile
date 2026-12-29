@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use orbit_core::{DeviceInfo, DeviceStatus, Hierarchy, Platform};
@@ -38,7 +38,7 @@ const SETTLE_BUDGET: Duration = Duration::from_secs(3);
 /// a screen that never settles is shown as it is after [`SETTLE_BUDGET`].
 pub async fn snapshot(driver: Arc<dyn Driver>, timeout: Duration) -> Snapshot {
     let t = Instant::now();
-    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref())).await;
+    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref(), &AtomicBool::new(false))).await;
     let ht = t.elapsed();
     let hierarchy = match tree {
         Ok(Ok(h)) => Ok(h),
@@ -51,9 +51,11 @@ pub async fn snapshot(driver: Arc<dyn Driver>, timeout: Duration) -> Snapshot {
 }
 
 /// Only the element tree (settled, as in [`snapshot`]); the picture comes from [`frame`].
-pub async fn tree(driver: Arc<dyn Driver>, timeout: Duration) -> Snapshot {
+/// Once `hurry` is set, the read under way is the last one: the person uses the device, and each
+/// read makes its app pause.
+pub async fn tree(driver: Arc<dyn Driver>, timeout: Duration, hurry: Arc<AtomicBool>) -> Snapshot {
     let t = Instant::now();
-    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref())).await;
+    let tree = tokio::time::timeout(timeout, settled_hierarchy(driver.as_ref(), &hurry)).await;
     let hierarchy = match tree {
         Ok(Ok(h)) => Ok(h),
         Ok(Err(e)) => Err(e.to_string()),
@@ -72,12 +74,16 @@ pub async fn frame(driver: Arc<dyn Driver>, timeout: Duration) -> Result<(orbit_
     }
 }
 
-async fn settled_hierarchy(driver: &dyn Driver) -> orbit_driver::Result<orbit_core::Hierarchy> {
+async fn settled_hierarchy(driver: &dyn Driver, hurry: &AtomicBool) -> orbit_driver::Result<orbit_core::Hierarchy> {
     let started = Instant::now();
     let mut tracker = orbit_runner::SettleTracker::default();
     loop {
         let h = driver.hierarchy().await?;
-        if tracker.observe(&h) || driver.hierarchy_is_settled() || started.elapsed() >= SETTLE_BUDGET {
+        if tracker.observe(&h)
+            || driver.hierarchy_is_settled()
+            || hurry.load(Ordering::Relaxed)
+            || started.elapsed() >= SETTLE_BUDGET
+        {
             return Ok(h);
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -211,6 +217,28 @@ pub fn keep_selected(devices: &mut Vec<DeviceSlot>, selected: Option<&DeviceSlot
     }
 }
 
+/// How often [`warm_up`] should be repeated: well under the time after which an idle helper ends.
+pub const WARM_EVERY: Duration = Duration::from_secs(120);
+
+/// Simulators whose helper is worth starting before anyone asks: running, and not the selected
+/// one, whose screen is being read (which starts it) anyway.
+pub fn to_warm(devices: &[DeviceSlot], selected: Option<&DeviceSlot>) -> Vec<Arc<dyn Driver>> {
+    devices
+        .iter()
+        .filter(|d| d.info.platform == Platform::Ios && d.info.is_emulator && d.info.status.is_online())
+        .filter(|d| selected.is_none_or(|s| s.info.id != d.info.id))
+        .map(|d| Arc::clone(&d.driver))
+        .collect()
+}
+
+/// Get devices ready for their first run, one at a time: several starts at once would slow the
+/// computer down. A device that cannot be started says why when it is used.
+pub async fn warm_up(devices: Vec<Arc<dyn Driver>>) {
+    for d in devices {
+        let _ = d.warm_up().await;
+    }
+}
+
 /// List devices. Android problems (adb missing) come back as a message next to the devices
 /// that did work, so the window can show both.
 pub async fn list(sources: &DeviceSources) -> (Vec<DeviceSlot>, Option<String>) {
@@ -262,7 +290,9 @@ pub async fn list(sources: &DeviceSources) -> (Vec<DeviceSlot>, Option<String>) 
         // Listed below, then filtered with the rest.
         // No Xcode is not a problem worth showing: most people test only Android.
         let host = &sources.ios_host;
-        for target in orbit_ios::list_all_targets().await {
+        let (targets, slow) = orbit_ios::list_all_targets().await;
+        problem = problem.or(slow);
+        for target in targets {
             let info = target.info();
             out.push(DeviceSlot { driver: Arc::new(orbit_ios::IosDriver::new(Arc::clone(host), target)), info });
         }
@@ -371,5 +401,25 @@ mod tests {
         let s = snapshot(Arc::new(dev), Duration::from_secs(5)).await;
         assert!(s.png.is_some());
         assert!(s.hierarchy.unwrap().nodes.iter().any(|e| e.short_id() == "username"));
+    }
+
+    #[tokio::test]
+    async fn other_running_simulators_are_warmed_up() {
+        async fn slot(id: &str, platform: Platform, is_emulator: bool, status: DeviceStatus) -> DeviceSlot {
+            let dev = orbit_mock::MockDevice::new(id).with_app(login_app());
+            let mut info = dev.device_info().await.unwrap();
+            (info.platform, info.is_emulator, info.status) = (platform, is_emulator, status);
+            DeviceSlot { driver: Arc::new(dev), info }
+        }
+        let devices = vec![
+            slot("selected", Platform::Ios, true, DeviceStatus::Online).await,
+            slot("ipad-sim", Platform::Ios, true, DeviceStatus::Online).await,
+            slot("shut-down", Platform::Ios, true, DeviceStatus::Offline).await,
+            slot("real-ipad", Platform::Ios, false, DeviceStatus::Online).await,
+            slot("phone", Platform::Android, true, DeviceStatus::Online).await,
+        ];
+        let ids = |v: Vec<Arc<dyn Driver>>| v.iter().map(|d| d.id().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(to_warm(&devices, devices.first())), ["ipad-sim"]);
+        assert_eq!(ids(to_warm(&devices, None)), ["selected", "ipad-sim"]);
     }
 }

@@ -92,6 +92,27 @@ fn run_mock_suite_passes_and_writes_reports() {
 }
 
 #[test]
+fn run_perf_prints_and_reports_performance() {
+    let art = scratch("perf");
+    let out = orbit(&[
+        "run",
+        "examples/flows/login.yaml",
+        "--mock",
+        "examples/mock/login-app/app.yaml",
+        "--perf",
+        "--artifacts-dir",
+        art.to_str().unwrap(),
+    ]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("performance: memory"), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(art.join("report.json")).unwrap()).unwrap();
+    assert!(report["results"][0]["perf"]["memory_peak"].as_u64().unwrap_or(0) > 0, "{report}");
+    assert!(std::fs::read_to_string(art.join("report.html")).unwrap().contains("<b>Performance</b>"));
+    let _ = std::fs::remove_dir_all(art);
+}
+
+#[test]
 fn run_failure_exits_1_with_screenshot_and_junit_failure() {
     let art = scratch("fail");
     std::fs::create_dir_all(&art).unwrap();
@@ -141,6 +162,19 @@ fn inspect_mock_suggests_selectors() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(text.contains("→ { id: username }"), "{text}");
+}
+
+#[test]
+fn inspect_lists_missing_labels_for_developers() {
+    let out = orbit(&["inspect", "--mock", "examples/mock/login-app/app.yaml", "--missing-labels"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.starts_with("com.example.login: "), "{text}");
+    assert!(text.lines().next().is_some_and(|l| l.ends_with("without an ID or label")), "{text}");
+    assert!(text.contains("Semantics(identifier"), "{text}");
+    // Not with the element list's own switches.
+    let both = orbit(&["inspect", "--mock", "examples/mock/login-app/app.yaml", "--missing-labels", "--json"]);
+    assert_eq!(both.status.code(), Some(2));
 }
 
 /// Regression guard for parallel scaling: simulated devices with a fixed delay per call must

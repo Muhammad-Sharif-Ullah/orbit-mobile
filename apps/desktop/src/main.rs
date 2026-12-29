@@ -240,7 +240,10 @@ async fn picture(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name: &str) {
     sleep(cx, 400).await;
     let shown = cx.update(|cx| cx.windows().into_iter().max_by_key(|w| w.window_id()));
     let Some(window) = shown else { return };
-    let saved = window.update(cx, |_, window, _| {
+    let saved = window.update(cx, |_, window, cx| {
+        // A covered window is not drawn again by itself.
+        window.refresh();
+        window.draw(cx).clear(cx);
         window
             .render_to_image()
             .map_err(|e| e.to_string())?
@@ -389,14 +392,70 @@ async fn interacts(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
         let _ = s.update(cx, |s, cx| s.refresh(cx));
         typed = typed || s.update(cx, |s, _| shows(s, "hi") && !shows(s, "hix")).unwrap_or(false);
     }
+    let _ = s.update(cx, |s, cx| s.show_shot_menu(gpui::point(gpui::px(980.), gpui::px(430.)), cx));
+    picture(s, cx, "6c-screenshot-menu").await;
+    let _ = s.update(cx, |s, cx| s.close_menu(cx));
+    // The two buttons under the keys. The person's clipboard and project are left as they were.
+    let clipboard = cx.update(|cx| cx.read_from_clipboard());
+    let temp = std::env::temp_dir().join(format!("orbit-selftest-shots-{}", std::process::id()));
+    let root = s.update(cx, |s, cx| {
+        let root = std::mem::replace(&mut s.root, temp.clone());
+        s.take_screenshot(orbit_studio::shot::Extent::Screen, cx);
+        root
+    });
+    let shot = until(s, cx, |s| s.status.starts_with("screenshot copied and saved")).await
+        && temp.join("screenshots").read_dir().is_ok_and(|d| d.count() == 1);
+    // The video button: once to start, once to save.
+    let _ = s.update(cx, |s, cx| s.toggle_film(cx));
+    let filmed = until(s, cx, |s| s.status.starts_with("recording a video")).await;
+    #[cfg(feature = "pictures")]
+    picture(s, cx, "6d-recording").await;
+    #[cfg(feature = "pictures")]
+    {
+        let _ = s.update(cx, |s, cx| s.show_run_menu(cx));
+        picture(s, cx, "6e-run-menu").await;
+        let _ = s.update(cx, |s, cx| s.close_menu(cx));
+    }
+    let _ = s.update(cx, |s, cx| s.toggle_film(cx));
+    let filmed = filmed
+        && until(s, cx, |s| s.status.starts_with("video saved")).await
+        && temp.join("recordings").read_dir().is_ok_and(|d| d.count() == 1);
+    sleep(cx, 200).await;
+    #[cfg(feature = "pictures")]
+    {
+        let _ = s.update(cx, |s, _| s.bottom = studio::BottomTab::Output);
+        picture(s, cx, "6f-saved").await;
+    }
+    // The message about it is there once, and opens it; a deleted file is not opened.
+    // The Output panel takes the message when the window draws.
+    let _ = until(s, cx, |s| s.links_to_last_saved() == 1).await;
+    let linked = s
+        .update(cx, |s, cx| {
+            let once = s.links_to_last_saved() == 1;
+            s.open_saved(&temp.join("gone.png"), cx);
+            once && s.status.starts_with("cannot open")
+        })
+        .unwrap_or(false);
+    if let Ok(root) = root {
+        let _ = s.update(cx, |s, _| s.root = root);
+    }
+    let _ = std::fs::remove_dir_all(&temp);
+    if let Some(b) = clipboard {
+        cx.update(|cx| cx.write_to_clipboard(b));
+    }
+    let _ = s.update(cx, |s, cx| s.rotate(cx));
+    let turned = until(s, cx, |s| s.ready()).await
+        && s.update(cx, |s, _| s.status.starts_with("turning the screen")).unwrap_or(false);
     let same = before.is_ok_and(|b| s.update(cx, |s, _| s.doc.text() == b).unwrap_or(false));
     let status = s.update(cx, |s, cx| {
         s.set_mode(Mode::Record, cx);
         s.visible_texts(8)
     });
-    let ok = reached && typed && same;
+    let ok = reached && typed && same && shot && filmed && linked && turned;
     if !ok {
-        eprintln!("selftest: interact: reached {reached}, typed {typed}, flow unchanged {same}, {status:?}");
+        eprintln!(
+            "selftest: interact: reached {reached}, typed {typed}, flow unchanged {same}, screenshot {shot}, video {filmed}, linked {linked}, turned {turned}, {status:?}"
+        );
     }
     ok
 }
@@ -509,9 +568,27 @@ async fn shortcuts_need_no_click(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> b
         });
     }
     let _ = s.update(cx, |s, cx| s.go(studio::Page::Explorer, cx));
-    let ok = works == [true, false, true, false];
+    draw(cx);
+    // The same keys with the cursor in the editor: what is not the editor's is the window's.
+    let mut modes = Vec::new();
+    for key in ["ctrl-5", "ctrl-4", "ctrl-6"] {
+        cx.update(|cx| {
+            let Some(w) = cx.windows().into_iter().min_by_key(|w| w.window_id()) else { return };
+            let _ = w.update(cx, |_, window, cx| {
+                let _ = s.update(cx, |s, cx| s.focus_editor(window, cx));
+                if let Ok(k) = gpui::Keystroke::parse(key) {
+                    window.dispatch_keystroke(k, cx);
+                }
+            });
+        });
+        draw(cx);
+        modes.extend(s.update(cx, |s, _| s.mode).ok());
+    }
+    use studio::Mode;
+    let switched = modes == [Mode::Inspect, Mode::Interact, Mode::Record];
+    let ok = works == [true, false, true, false] && switched;
     if !ok {
-        eprintln!("selftest: shortcuts without a click: {works:?}");
+        eprintln!("selftest: shortcuts without a click: {works:?}, modes {modes:?}");
     }
     ok
 }
@@ -534,6 +611,146 @@ async fn copies_a_line(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
     let ok = copied && text.starts_with("✓ 1 launch") && text.lines().count() == 1;
     if !ok {
         eprintln!("selftest: copying one line gave {text:?}");
+    }
+    ok
+}
+
+/// The Inspector: a filter finds an element, a pick in the tree and one on the picture agree,
+/// every element can be outlined, and the missing labels make a report.
+async fn inspects_the_tree(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
+    use studio::Mode;
+    let _ = s.update(cx, |s, cx| s.go(studio::Page::Explorer, cx));
+    let before = s.update(cx, |s, cx| {
+        let mode = s.mode;
+        s.set_mode(Mode::Inspect, cx);
+        s.sizes.props_open = true;
+        mode
+    });
+    settle(s, cx, true).await;
+    let Ok(Some((node, id, center))) = s.update(cx, |s, _| s.tree_target()) else {
+        eprintln!("selftest: inspector: no element with an ID on screen");
+        return false;
+    };
+    #[cfg(feature = "pictures")]
+    {
+        let _ = s.update(cx, |s, cx| s.show_element_menu(node, cx));
+        picture(s, cx, "8b-element-menu").await;
+        let _ = s.update(cx, |s, cx| s.close_menu(cx));
+    }
+    let _ = s.update(cx, |s, cx| s.set_tree_filter(&id.to_uppercase(), cx));
+    draw(cx);
+    let filtered = s.update(cx, |s, _| s.tree_nodes()).unwrap_or_default();
+    let found = filtered.iter().any(|(n, m)| *n == node && *m);
+    let _ = s.update(cx, |s, cx| {
+        s.set_tree_filter("", cx);
+        s.pick_in_tree(Some(node), cx);
+    });
+    draw(cx);
+    let from_tree = s.update(cx, |s, _| s.picked_element()).ok().flatten() == Some(node);
+    // A click on the picture picks the element there, and its row shows.
+    let _ = s.update(cx, |s, cx| {
+        s.pick_in_tree(None, cx);
+        s.gesture(center, Gesture::Tap(center), cx);
+    });
+    draw(cx);
+    let from_picture = s
+        .update(cx, |s, _| s.picked_element().is_some_and(|p| s.tree_nodes().iter().any(|(n, _)| *n == p)))
+        .unwrap_or(false);
+    let _ = s.update(cx, |s, cx| s.set_outline_all(true, cx));
+    draw(cx);
+    picture(s, cx, "inspector").await;
+    let outlined = s.update(cx, |s, _| s.outline_count()).unwrap_or(0) > 0;
+    let report = s.update(cx, |s, _| s.missing_text()).ok().flatten().unwrap_or_default();
+    let reported = report.lines().next().is_some_and(|l| l.ends_with("without an ID or label"));
+    let _ = s.update(cx, |s, cx| {
+        s.set_outline_all(false, cx);
+        s.pick_in_tree(None, cx);
+        if let Ok(m) = before {
+            s.set_mode(m, cx);
+        }
+    });
+    let ok = found && from_tree && from_picture && outlined && reported;
+    if !ok {
+        eprintln!(
+            "selftest: inspector: filter {found}, tree pick {from_tree}, picture pick {from_picture}, outlines {outlined}, report {report:?}"
+        );
+    }
+    ok
+}
+
+/// The Performance strip reads the app in front, and a run while it is open is measured.
+async fn shows_performance(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
+    let _ = s.update(cx, |s, cx| {
+        if !s.perf_open() {
+            s.toggle_perf(cx);
+        }
+    });
+    let mut read = false;
+    for _ in 0..60 {
+        sleep(cx, 100).await;
+        if s.update(cx, |s, _| s.perf_samples() >= 3).unwrap_or(false) {
+            read = true;
+            break;
+        }
+    }
+    picture(s, cx, "6h-performance").await;
+    let _ = s.update(cx, |s, cx| s.run_flow(false, cx));
+    let mut found = false;
+    for _ in 0..150 {
+        sleep(cx, 100).await;
+        if s.update(cx, |s, _| s.perf_findings().is_some_and(|f| f.contains("performance: memory"))).unwrap_or(false) {
+            found = true;
+            break;
+        }
+    }
+    picture(s, cx, "6i-performance-run").await;
+    let _ = s.update(cx, |s, cx| s.toggle_perf(cx));
+    if !(read && found) {
+        eprintln!("selftest: performance: read {read}, run measured {found}");
+    }
+    read && found
+}
+
+/// Device actions from the menu beside the picture: steps in Record, done at once in Interact.
+async fn uses_device_actions(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
+    use studio::Mode;
+    use studio::menu::Control;
+    let control = |s: &WeakEntity<Studio>, c: Control, cx: &mut AsyncApp| {
+        let s = s.clone();
+        cx.update(|cx| {
+            let Some(w) = cx.windows().into_iter().min_by_key(|w| w.window_id()) else { return };
+            let _ = w.update(cx, |_, window, cx| {
+                let _ = s.update(cx, |s, cx| s.device_control(c, window, cx));
+            });
+        });
+    };
+    let before = s.update(cx, |s, cx| {
+        let m = s.mode;
+        s.set_mode(Mode::Record, cx);
+        s.show_controls_menu(gpui::point(gpui::px(980.), gpui::px(430.)), cx);
+        m
+    });
+    picture(s, cx, "6g-device-actions").await;
+    let _ = s.update(cx, |s, cx| s.close_menu(cx));
+    control(s, Control::Appearance(true), cx);
+    settle(s, cx, true).await;
+    control(s, Control::AskLocation, cx);
+    let _ = s.update(cx, |s, cx| s.answer_ask("23.8103, 90.4125", cx));
+    settle(s, cx, true).await;
+    let text = s.update(cx, |s, _| s.doc.text()).unwrap_or_default();
+    let recorded = text.contains("appearance: dark") && text.contains("set_location: { lat: 23.8103, lon: 90.4125 }");
+    // In Interact the same button only does it.
+    let _ = s.update(cx, |s, cx| s.set_mode(Mode::Interact, cx));
+    control(s, Control::Appearance(false), cx);
+    settle(s, cx, true).await;
+    let after = s.update(cx, |s, _| s.doc.text()).unwrap_or_default();
+    let not_recorded = after == text;
+    if let Ok(m) = before {
+        let _ = s.update(cx, |s, cx| s.set_mode(m, cx));
+    }
+    let ok = recorded && not_recorded;
+    if !ok {
+        eprintln!("selftest: device actions: recorded {recorded}, interact kept the flow {not_recorded}:\n{after}");
     }
     ok
 }
@@ -613,7 +830,8 @@ async fn opens_every_page(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
                     "go-overview" => px(63.),
                     "go-tests" => px(94.),
                     "go-devices" => px(125.),
-                    _ => h - px(26. + 4. + 15.),
+                    // Settings, above the row that folds the side bar.
+                    _ => h - px(26. + 4. + 15. + 29.),
                 };
                 click(window, gpui::point(px(26.), y), cx);
             })
@@ -690,6 +908,30 @@ async fn settings_apply(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
         }
     }
     picture(s, cx, "14-settings-editor").await;
+    let _ = s.update(cx, |s, cx| s.show_section(Section::Keyboard, cx));
+    picture(s, cx, "14b-shortcuts").await;
+    let _ = s.update(cx, |s, cx| s.show_section(Section::CommandLine, cx));
+    let _ = until(s, cx, |s| s.cli_checked()).await;
+    picture(s, cx, "14c-command-line").await;
+    let _ = s.update(cx, |s, cx| s.show_section(Section::About, cx));
+    // The photo is downloaded, and the first drawing only starts reading the images.
+    #[cfg(feature = "pictures")]
+    {
+        sleep(cx, 3000).await;
+        picture(s, cx, "14e-about").await;
+        sleep(cx, 1000).await;
+    }
+    picture(s, cx, "14e-about").await;
+    // Installing changes the person's home: only in a throwaway one (ORBIT_SELFTEST_INSTALL=1).
+    #[cfg(feature = "pictures")]
+    if std::env::var_os("ORBIT_SELFTEST_INSTALL").is_some() {
+        let _ = s.update(cx, |s, cx| s.install_cli_now(cx));
+        let done = until(s, cx, |s| s.cli_checked() && !s.cli_busy()).await;
+        sleep(cx, 1500).await;
+        let _ = until(s, cx, |s| s.cli_checked()).await;
+        picture(s, cx, "14d-command-line-installed").await;
+        eprintln!("selftest: cli install done {done}: {}", s.update(cx, |s, _| s.status.clone()).unwrap_or_default());
+    }
     for (theme, name) in [(1, "dark"), (2, "light")] {
         for (page, what) in [
             (Page::Settings, "settings"),
@@ -934,6 +1176,9 @@ async fn run_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp) -> i32 {
     more.push(("editor_font", clicks_land_after_a_font_change(&s, cx).await));
     more.push(("list_button", a_list_closes_by_its_button(&s, cx).await));
     more.push(("device_id", copies_a_device_id(&s, cx).await));
+    more.push(("inspector", inspects_the_tree(&s, cx).await));
+    more.push(("device_actions", uses_device_actions(&s, cx).await));
+    more.push(("performance", shows_performance(&s, cx).await));
     more.push(("narrow", the_bar_fits_a_narrow_window(&s, cx).await));
     more.push(("own_window", moves_to_its_own_window(&s, cx).await));
     let setup_ok = sets_up_a_device(&s, cx).await;
@@ -988,6 +1233,25 @@ impl DeviceTest {
 
 /// The same, on a real device, using only the system Settings app (read-only: it opens a page
 /// and goes back). Prints the recorded YAML and timings.
+/// Scroll the page by hand, up and down, and count the pictures shown in each second.
+async fn scrolls_live(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> Vec<usize> {
+    // The flow closed the app.
+    let _ = s.update(cx, |s, cx| s.run_step(0, cx));
+    settle(s, cx, true).await;
+    let _ = s.update(cx, |s, cx| s.set_mode(studio::Mode::Interact, cx));
+    sleep(cx, 500).await;
+    let mut shown = Vec::new();
+    for direction in [-1f32, 1., -1., 1.] {
+        for _ in 0..60 {
+            let _ = s.update(cx, |s, cx| s.scroll_live((0.5, 0.5), 0., direction * 0.012, cx));
+            sleep(cx, 15).await;
+        }
+        shown.push(s.update(cx, |s, _| s.fps()).unwrap_or_default());
+        sleep(cx, 800).await;
+    }
+    shown
+}
+
 async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: DeviceTest) -> i32 {
     let started = std::time::Instant::now();
     let dir = std::env::temp_dir().join(format!("orbit-desktop-{}-{}", test.platform, std::process::id()));
@@ -1051,6 +1315,7 @@ async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: Dev
     settle(&s, cx, false).await;
     step("full_run_ms", t);
 
+    let scroll_fps = scrolls_live(&s, cx).await;
     let Ok((saved, steps, run, m, peak_fps)) = s.update(cx, |s, _| {
         (
             std::fs::read_to_string(s.doc.path()).unwrap_or_default(),
@@ -1075,7 +1340,7 @@ async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: Dev
     }
     println!("{saved}");
     println!(
-        "{{\"run\":\"{}\",\"step_status\":\"{:?}\",\"steps_passed\":{all_passed},{},\"peak_fps\":{},\"total_ms\":{},\"render_max_ms\":{:.3},\"handler_max_ms\":{:.3}}}",
+        "{{\"run\":\"{}\",\"step_status\":\"{:?}\",\"steps_passed\":{all_passed},{},\"peak_fps\":{},\"scroll_fps\":{scroll_fps:?},\"total_ms\":{},\"render_max_ms\":{:.3},\"handler_max_ms\":{:.3}}}",
         run.map_or("none", |r| r.label()),
         steps,
         timings.join(","),

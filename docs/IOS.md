@@ -97,8 +97,16 @@ simulators `launch: { permissions: grant }` avoids most prompts. See
 
 - `hide_keyboard` is not supported while the keyboard is up (iOS has no generic way); tap
   outside the field or press `enter`.
+- On a simulator, `launch` passes `-UIAnimationDragCoefficient 0.1`, so UIKit pages slide in ten
+  times faster. Apps that draw their own animations (Flutter) are not affected. To keep the normal
+  speed: `launch: { args: { UIAnimationDragCoefficient: 1 } }`.
 - No settled-screen signal from the helper: the runner compares two reads instead, which adds
-  about one read (100 ms) per step.
+  about one read (100 ms) per step. A screen confirmed less than 100 ms ago is not read again by
+  the next step.
+- While the desktop app is open it keeps the helper of every running simulator ready, so a first
+  run does not wait for its start. Each takes about 115 MB, so the ones not in use are left to end
+  when macOS reports that memory is short. Two Orbits (app and CLI) that need the same helper at once
+  share one start.
 - Real devices: verified up to the trust step on an iPad (10th gen, iOS 27.2.1); the checklist
   was tested with simulated devices only.
 - `back` on an iPad can tap the wrong button in a split view.
@@ -108,3 +116,22 @@ simulators `launch: { permissions: grant }` avoids most prompts. See
 Sources: [Appium XCUITest real-device configuration](https://appium.github.io/appium-xcuitest-driver/9.3/preparation/real-device-config),
 [Appium: run a preinstalled WebDriverAgent](https://appium.github.io/appium-xcuitest-driver/11.4/guides/run-preinstalled-wda/),
 [Apple: interacting with devices using the command line](https://developer.apple.com/documentation/xcode/interacting-with-devices-using-the-command-line).
+
+## Video
+
+`orbit run --video`, `start_video` and the app's video button work on both kinds of device:
+
+- **Simulator:** `simctl io recordVideo`. It stores a picture only when the screen changes, and a
+  turned screen is filmed upright.
+- **Real iPhone or iPad:** there is no recorder Orbit can start, so the helper joins its own
+  screenshots into an MP4: about four pictures a second, at most 1280 pixels high. Steps can take
+  slightly longer meanwhile. A video started with the app's button ends when a test run on that
+  device ends, because the helper ends with it; what was filmed until then is kept.
+
+## Speed: XCTest's wait for an idle app
+
+Before every read of the screen and every touch, XCTest waits until the app is idle. An app that
+keeps drawing (Flutter, spinners, animated banners) is never idle, so each call waited about 3 s.
+The helper switches that wait off (private XCTest methods, as WebDriverAgent does); Orbit checks
+itself that the screen has settled. Set `ORBIT_IOS_WAIT_IDLE=1` to keep Apple's wait. If a later
+Xcode renames the methods, the helper changes nothing and is only slower.

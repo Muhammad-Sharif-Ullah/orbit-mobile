@@ -15,7 +15,8 @@ use super::sidebar::nav_row;
 use crate::controls::{caution, dropdown, setting_row, slider, step_button, toggle};
 use crate::icons::Icon;
 use crate::theme::{
-    ACCENT_FILL, FAINT, LINE, MENU, MUTED, ON_ACCENT, TEXT, c, card, editor_background, editor_colors, fixed, mono, tip,
+    ACCENT_FILL, FAINT, LINE, MENU, MUTED, ON_ACCENT, PASS, TEXT, WARN, c, card, editor_background, editor_colors,
+    fixed, mono, tip,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub enum Section {
     Appearance,
     Editor,
     Keyboard,
+    CommandLine,
     About,
 }
 
@@ -47,6 +49,22 @@ pub(super) struct Page {
     sliding: bool,
     /// The switch changed last, which slides.
     flipped: &'static str,
+    /// The `orbit` command on this computer.
+    pub(super) cli: CliState,
+    /// The author's photo on the About page, once downloaded.
+    pub(super) photo: Option<std::sync::Arc<gpui::Image>>,
+    pub(super) photo_asked: bool,
+}
+
+/// What is known about the `orbit` command here.
+#[derive(Debug, Default)]
+pub(super) struct CliState {
+    pub checked: bool,
+    pub busy: bool,
+    /// Where it is and its version (or why it did not say).
+    pub found: Option<(std::path::PathBuf, Result<String, String>)>,
+    /// What the last install did.
+    pub message: Option<Result<String, String>>,
 }
 
 impl Page {
@@ -58,6 +76,9 @@ impl Page {
             button: Rc::default(),
             track: Rc::default(),
             sliding: false,
+            cli: CliState::default(),
+            photo: None,
+            photo_asked: false,
             flipped: "",
         }
     }
@@ -120,6 +141,12 @@ impl Studio {
     pub fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.settings.section = section;
         self.settings.open = None;
+        if section == Section::CommandLine {
+            self.check_cli(cx);
+        }
+        if section == Section::About {
+            self.fetch_photo(cx);
+        }
         cx.notify();
     }
 
@@ -392,38 +419,28 @@ impl Studio {
     fn keyboard() -> Vec<AnyElement> {
         let mac = cfg!(target_os = "macos");
         let keys = |m: &str, other: &str| if mac { m.to_string() } else { other.to_string() };
-        let groups: [(&'static str, Vec<(&'static str, String)>); 3] = [
-            (
-                "Window",
-                vec![
-                    ("Settings", keys("⌘,", "Ctrl+,")),
-                    ("Fold the sidebar", keys("⌘B", "Ctrl+B")),
-                    ("Fold the bottom panel", keys("⌘J", "Ctrl+J")),
-                    ("Show or hide properties", keys("⌥⌘B", "Ctrl+Alt+B")),
-                    ("Quit", keys("⌘Q", "Ctrl+Q")),
-                ],
-            ),
-            (
-                "Run",
-                vec![
-                    ("Run Test", keys("⌘R", "Ctrl+R")),
-                    ("Run from the selected step", keys("⇧⌘R", "Ctrl+Shift+R")),
-                    ("Save", keys("⌘S", "Ctrl+S")),
-                ],
-            ),
-            (
-                "Editor",
-                vec![
-                    ("Suggestions", "Ctrl+Space".into()),
-                    ("Undo, redo", keys("⌘Z, ⇧⌘Z", "Ctrl+Z, Ctrl+Shift+Z")),
-                    ("Comment lines", keys("⌘/", "Ctrl+/")),
-                    ("Indent, outdent", keys("⇥, ⇧⇥", "Tab, Shift+Tab")),
-                    ("Move lines", keys("⌥↑, ⌥↓", "Alt+↑, Alt+↓")),
-                    ("Duplicate line", keys("⇧⌘D", "Ctrl+Shift+D")),
-                    ("Delete line", keys("⇧⌘K", "Ctrl+Shift+K")),
-                ],
-            ),
-        ];
+        let mut groups: Vec<(&'static str, Vec<(&'static str, String)>)> = orbit_studio::shortcuts::Group::ALL
+            .into_iter()
+            .map(|g| {
+                let rows = orbit_studio::shortcuts::ALL.iter().filter(|s| s.group == g);
+                (g.title(), rows.map(|s| (s.what, s.keys(mac))).collect())
+            })
+            .collect();
+        if let Some((_, rows)) = groups.first_mut() {
+            rows.push(("Quit", keys("⌘Q", "Ctrl+Q")));
+        }
+        groups.push((
+            "Editor",
+            vec![
+                ("Suggestions", "Ctrl+Space".into()),
+                ("Undo, redo", keys("⌘Z, ⇧⌘Z", "Ctrl+Z, Ctrl+Shift+Z")),
+                ("Comment lines", keys("⌘/", "Ctrl+/")),
+                ("Indent, outdent", keys("⇥, ⇧⇥", "Tab, Shift+Tab")),
+                ("Move lines", keys("⌥↑, ⌥↓", "Alt+↑, Alt+↓")),
+                ("Duplicate line", keys("⇧⌘D", "Ctrl+Shift+D")),
+                ("Delete line", keys("⇧⌘K", "Ctrl+Shift+K")),
+            ],
+        ));
         groups
             .into_iter()
             .map(|(title, rows)| {
@@ -443,24 +460,226 @@ impl Studio {
             .collect()
     }
 
-    fn about() -> Vec<AnyElement> {
-        let notice = include_str!("../../../../NOTICE");
-        vec![
-            card()
-                .p_4()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Orbit"))
-                .child(div().text_color(c(MUTED)).child(concat!("Version ", env!("CARGO_PKG_VERSION"))))
-                .child(div().text_color(c(MUTED)).child("Open-source mobile test automation. MIT License."))
-                .into_any_element(),
-            card()
-                .p_4()
-                .child(div().font_weight(FontWeight::SEMIBOLD).pb_2().child("Credits"))
-                .child(div().text_xs().text_color(c(MUTED)).child(notice))
-                .into_any_element(),
-        ]
+    /// The `orbit` that comes with this app: next to it (in the Mac app, inside it).
+    fn bundled_cli() -> Option<std::path::PathBuf> {
+        let name = if cfg!(windows) { "orbit.exe" } else { "orbit" };
+        std::env::current_exe().ok()?.parent().map(|d| d.join(name)).filter(|p| p.is_file())
+    }
+
+    fn cli_places() -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+        (home.into(), std::env::var_os("LOCALAPPDATA").map(Into::into))
+    }
+
+    /// Look for `orbit` and ask its version.
+    pub fn check_cli(&mut self, cx: &mut Context<Self>) {
+        let os = std::env::consts::OS;
+        let (home, local) = Self::cli_places();
+        let dirs =
+            orbit_studio::cli_setup::search_dirs(os, &home, local.as_deref(), std::env::var_os("PATH").as_deref());
+        let found = orbit_studio::cli_setup::find(dirs, os);
+        let task = self.rt.spawn(async move {
+            match found {
+                Some(p) => Some((p.clone(), orbit_studio::cli_setup::version_of(&p).await)),
+                None => None,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await.ok().flatten();
+            let _ = this.update(cx, |s, cx| {
+                s.settings.cli.found = found;
+                s.settings.cli.checked = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// How many things in Settings want the person's attention (the badge on Settings): for
+    /// now, an orbit command that is missing or older than this app.
+    pub(super) fn settings_alerts(&self) -> usize {
+        let cli = &self.settings.cli;
+        let behind = match &cli.found {
+            None => true,
+            Some((_, Ok(v))) => orbit_studio::cli_setup::is_older(v, env!("CARGO_PKG_VERSION")),
+            Some((_, Err(_))) => false,
+        };
+        usize::from(cli.checked && behind)
+    }
+
+    pub fn cli_checked(&self) -> bool {
+        self.settings.cli.checked
+    }
+
+    #[cfg(feature = "pictures")]
+    pub fn cli_busy(&self) -> bool {
+        self.settings.cli.busy
+    }
+
+    #[cfg(feature = "pictures")]
+    pub fn install_cli_now(&mut self, cx: &mut Context<Self>) {
+        self.settings.cli.checked = false;
+        self.install_cli(cx);
+    }
+
+    fn install_cli(&mut self, cx: &mut Context<Self>) {
+        let Some(bundled) = Self::bundled_cli() else { return };
+        if self.settings.cli.busy {
+            return;
+        }
+        self.settings.cli.busy = true;
+        let found = self.settings.cli.found.as_ref().map(|(p, _)| p.clone());
+        let (home, local) = Self::cli_places();
+        let shell = std::env::var("SHELL").unwrap_or_default();
+        let task = self.rt.spawn(async move {
+            let os = std::env::consts::OS;
+            orbit_studio::cli_setup::install(&bundled, found.as_deref(), os, &home, local.as_deref(), &shell).await
+        });
+        cx.spawn(async move |this, cx| {
+            let r = task.await.unwrap_or_else(|e| Err(format!("the install stopped: {e}; try again")));
+            let _ = this.update(cx, |s, cx| {
+                s.settings.cli.busy = false;
+                s.status = match &r {
+                    Ok(m) => m.clone(),
+                    Err(e) => format!("orbit was not installed: {e}"),
+                };
+                s.settings.cli.message = Some(r);
+                s.check_cli(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn uninstall_cli(&mut self, cx: &mut Context<Self>) {
+        let Some((program, _)) = self.settings.cli.found.clone() else { return };
+        if self.settings.cli.busy {
+            return;
+        }
+        self.settings.cli.busy = true;
+        let (home, _) = Self::cli_places();
+        let task = self
+            .rt
+            .spawn(async move { orbit_studio::cli_setup::uninstall(&program, std::env::consts::OS, &home).await });
+        cx.spawn(async move |this, cx| {
+            let r = task.await.unwrap_or_else(|e| Err(format!("it stopped: {e}; try again")));
+            let _ = this.update(cx, |s, cx| {
+                s.settings.cli.busy = false;
+                s.status = match &r {
+                    Ok(m) => m.clone(),
+                    Err(e) => format!("orbit was not removed: {e}"),
+                };
+                s.settings.cli.message = Some(r);
+                s.check_cli(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn command_line(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use orbit_studio::cli_setup::{install_command, is_older};
+        let app = env!("CARGO_PKG_VERSION");
+        let cli = &self.settings.cli;
+        let bundled = Self::bundled_cli().is_some();
+        let (state, color, action) = match &cli.found {
+            _ if !cli.checked => ("Looking for orbit…".to_string(), MUTED, None),
+            None => ("Not installed".to_string(), MUTED, Some("Install")),
+            Some((p, Ok(v))) if is_older(v, app) => {
+                (format!("orbit {v} is installed at {}; {app} comes with this app", p.display()), WARN, Some("Update"))
+            }
+            Some((p, Ok(v))) => (format!("orbit {v} is installed at {} and up to date", p.display()), PASS, None),
+            Some((p, Err(e))) => (format!("{} is there but {e}", p.display()), WARN, Some("Install again")),
+        };
+        let mut status = card()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("The orbit command"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(c(MUTED))
+                    .child("Runs flows from a terminal, in CI and on servers: orbit run, orbit devices, orbit doctor."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(8.)).rounded_full().bg(c(color)))
+                    .child(div().flex_1().min_w_0().text_sm().text_color(c(TEXT)).child(state)),
+            );
+        if let Some(label) = action {
+            let label = if cli.busy { "Installing…" } else { label };
+            status = status.child(div().flex().gap_2().child(crate::theme::button(
+                "cli-install",
+                label,
+                crate::theme::Kind::Primary,
+                bundled && !cli.busy,
+                cx.listener(|s, _: &ClickEvent, _, cx| s.install_cli(cx)),
+            )));
+            if !bundled {
+                status = status.child(
+                    div()
+                        .text_xs()
+                        .text_color(c(FAINT))
+                        .child("This copy of the app has no orbit inside: use the line below."),
+                );
+            }
+        }
+        if cli.found.is_some() {
+            status = status.child(div().flex().child(crate::theme::button(
+                "cli-uninstall",
+                "Uninstall",
+                crate::theme::Kind::Secondary,
+                !cli.busy,
+                cx.listener(|s, _: &ClickEvent, _, cx| s.uninstall_cli(cx)),
+            )));
+        }
+        if let Some(m) = &cli.message {
+            let (text, color) = match m {
+                Ok(t) => (t.clone(), PASS),
+                Err(e) => (e.clone(), WARN),
+            };
+            status = status.child(div().text_sm().text_color(c(color)).child(text));
+        }
+        let line = install_command(std::env::consts::OS);
+        let terminal = card()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("From a terminal"))
+            .child(div().text_sm().text_color(c(MUTED)).child(if cfg!(windows) {
+                "Install or update the newest version, in PowerShell:"
+            } else {
+                "Install or update the newest version:"
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(c(crate::theme::FIELD))
+                    .child(div().flex_1().min_w_0().font_family(mono()).text_xs().child(line))
+                    .child(crate::theme::icon_button(
+                        "cli-copy",
+                        "Copy",
+                        Icon::Copy,
+                        true,
+                        cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(line.to_string()));
+                            s.status = "copied the install command".into();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(div().text_sm().text_color(c(MUTED)).child("Later, orbit update does the same."));
+        vec![status.into_any_element(), terminal.into_any_element()]
     }
 
     pub(super) fn settings(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -480,6 +699,7 @@ impl Studio {
             (Section::Appearance, Icon::Theme, "set-appearance", "Appearance"),
             (Section::Editor, Icon::Code, "set-editor", "Editor"),
             (Section::Keyboard, Icon::Keyboard, "set-keyboard", "Keyboard shortcuts"),
+            (Section::CommandLine, Icon::Code, "set-cli", "Command line"),
             (Section::About, Icon::Info, "set-about", "About"),
         ] {
             nav = nav.child(
@@ -491,7 +711,8 @@ impl Studio {
             Section::Appearance => ("Appearance", self.appearance(cx)),
             Section::Editor => ("Editor", self.editor_settings(cx)),
             Section::Keyboard => ("Keyboard shortcuts", Self::keyboard()),
-            Section::About => ("About", Self::about()),
+            Section::CommandLine => ("Command line", self.command_line(cx)),
+            Section::About => ("About", self.about_page(window, cx)),
         };
         div()
             .id("settings")

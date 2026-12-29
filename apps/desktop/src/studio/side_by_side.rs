@@ -6,9 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    ClickEvent, Context, FontWeight, Image, ImageFormat, ImageSource, RenderImage, Window, div, img, prelude::*, px,
-};
+use gpui::{ClickEvent, Context, FontWeight, ImageSource, RenderImage, Window, div, img, prelude::*, px};
 use orbit_core::{DeviceId, StepStatus};
 use orbit_scheduler::{DeviceSlot, Strategy};
 
@@ -93,15 +91,9 @@ impl Studio {
                     let hash = hash_bytes(&frame.bytes);
                     let known = this.update(cx, |s, _| s.side.pictures.get(&id).is_some_and(|(_, h)| *h == hash));
                     if !known.unwrap_or(true) {
-                        let format = match frame.format {
-                            orbit_driver::FrameFormat::Png => ImageFormat::Png,
-                            orbit_driver::FrameFormat::Jpeg => ImageFormat::Jpeg,
-                        };
                         let svg = cx.update(|cx| cx.svg_renderer());
-                        let decode = cx
-                            .background_executor()
-                            .spawn(async move { Image::from_bytes(format, frame.bytes).to_image_data(svg) });
-                        if let Ok(picture) = decode.await {
+                        let decode = cx.background_executor().spawn(async move { super::picture_of(frame, svg) });
+                        if let Some(picture) = decode.await {
                             let _ = this.update(cx, |s, cx| {
                                 if s.side.round != round {
                                     cx.drop_image(picture, None);

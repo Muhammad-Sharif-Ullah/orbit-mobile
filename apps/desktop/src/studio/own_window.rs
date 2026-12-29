@@ -32,6 +32,9 @@ impl Render for DeviceWindow {
             .bg(c(WINDOW))
             .text_color(c(TEXT))
             .text_sm()
+            .on_key_down(cx.listener(|w, ev: &gpui::KeyDownEvent, window, cx| {
+                w.studio.update(cx, |s, cx| s.on_window_key(ev, window, cx));
+            }))
             .when(bare, |d| d.child(self.bar(cx)))
             .child(div().flex_1().min_h_0().child(view))
             .children(window::edges(window))
