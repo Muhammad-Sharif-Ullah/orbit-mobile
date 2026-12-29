@@ -149,6 +149,11 @@ jobs:
           path: dist
           pattern: dist-*
           merge-multiple: true
+      - name: The one-line installer works with these downloads
+        run: |
+          export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
+          ORBIT_VERSION="$GITHUB_REF_NAME" ORBIT_DOWNLOAD="file://$PWD/dist" sh dist/install.sh
+          "$HOME/.local/bin/orbit" --version
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - name: Create the release
