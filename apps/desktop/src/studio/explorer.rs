@@ -7,7 +7,7 @@ use gpui::{
     ClickEvent, Context, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*,
     px,
 };
-use orbit_core::DeviceInfo;
+use orbit_core::{DeviceInfo, FlowStatus};
 
 use super::Studio;
 use super::menu::Menu;
@@ -255,13 +255,40 @@ impl Studio {
                 }))
                 .into_any_element();
         }
-        let status = self.file_status.get(&e.path).copied();
+        // A mark from the run going on is newer than a result from an earlier run.
+        let status = match self.marks.get(&e.path) {
+            Some(orbit_studio::subflow::Mark::Passed) => Some(FlowStatus::Passed),
+            Some(orbit_studio::subflow::Mark::Failed) => Some(FlowStatus::Failed),
+            Some(_) => None,
+            None => self.file_status.get(&e.path).copied(),
+        };
+        // Where the file stands in the run going on: waiting, running, passed, failed.
+        let mark = self.marks.get(&e.path).map(|m| {
+            use orbit_studio::subflow::Mark;
+            match m {
+                Mark::Waiting => ("○", FAINT, "waiting"),
+                Mark::Running => ("●", ACCENT, "running"),
+                Mark::Passed => ("✓", crate::theme::PASS, "passed"),
+                Mark::Failed => ("✕", crate::theme::FAIL, "failed"),
+            }
+        });
         row.child(div().w(px(14.)))
             .child(icon(Icon::File, 15.).text_color(c(match status {
                 Some(s) => flow_color(Some(s)),
                 None => MUTED,
             })))
             .child(div().flex_1().min_w_0().truncate().when(open, |d| d.font_weight(FontWeight::MEDIUM)).child(name))
+            .when_some(mark, |d, (glyph, role, what)| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("mark-{}", e.path.display())))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(c(role))
+                        .tooltip(crate::theme::tip_text(what.into()))
+                        .child(glyph),
+                )
+            })
             .when(open && self.dirty, |d| d.child(div().text_xs().text_color(c(FAINT)).child("●")))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 s.page = super::Page::Explorer;
@@ -272,7 +299,7 @@ impl Studio {
 
     /// Show an edit box in place of the item's name.
     pub(super) fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = if path.is_dir() {
+        let name = if path.is_dir() || orbit_studio::files::is_env_file(&path) {
             path.file_name().map(|n| n.to_string_lossy().into_owned())
         } else {
             path.file_stem().map(|n| n.to_string_lossy().into_owned())

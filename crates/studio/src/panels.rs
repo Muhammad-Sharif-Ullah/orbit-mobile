@@ -11,6 +11,15 @@ pub enum Split {
     Props,
     /// Above the bottom panel.
     Bottom,
+    /// Between the screen tree and the element's details, in the Inspector.
+    Tree,
+}
+
+impl Split {
+    /// Dragged up and down rather than sideways.
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Split::Bottom | Split::Tree)
+    }
 }
 
 /// Panel sizes in pixels and what is folded away; the editor takes what is left.
@@ -21,6 +30,8 @@ pub struct Panels {
     pub preview: Option<f32>,
     pub props: f32,
     pub bottom: f32,
+    /// The screen tree's height in the Inspector.
+    pub tree: f32,
     pub left_open: bool,
     pub props_open: bool,
     pub bottom_open: bool,
@@ -37,8 +48,9 @@ impl Default for Panels {
         Self {
             left: 236.,
             preview: None,
-            props: 260.,
+            props: 300.,
             bottom: 210.,
+            tree: 300.,
             left_open: true,
             props_open: false,
             bottom_open: true,
@@ -56,6 +68,7 @@ impl Panels {
             Split::Preview => self.preview = Some(v.clamp(PREVIEW_MIN, 1600.)),
             Split::Props => self.props = v.clamp(200., 520.),
             Split::Bottom => self.bottom = v.clamp(80., 700.),
+            Split::Tree => self.tree = v.clamp(90., 1200.),
         }
     }
 
@@ -76,8 +89,8 @@ impl Panels {
     pub fn to_text(&self) -> String {
         let preview = self.preview.map_or("auto".to_string(), |p| p.to_string());
         format!(
-            "left={}\npreview={preview}\nprops={}\nbottom={}\nleft_open={}\nprops_open={}\nbottom_open={}\n",
-            self.left, self.props, self.bottom, self.left_open, self.props_open, self.bottom_open
+            "left={}\npreview={preview}\nprops={}\nbottom={}\ntree={}\nleft_open={}\nprops_open={}\nbottom_open={}\n",
+            self.left, self.props, self.bottom, self.tree, self.left_open, self.props_open, self.bottom_open
         )
     }
 
@@ -99,6 +112,7 @@ impl Panels {
                 ("preview", Some(n), _) => p.set(Split::Preview, n),
                 ("props", Some(n), _) => p.set(Split::Props, n),
                 ("bottom", Some(n), _) => p.set(Split::Bottom, n),
+                ("tree", Some(n), _) => p.set(Split::Tree, n),
                 ("left_open", _, Some(b)) => p.left_open = b,
                 ("props_open", _, Some(b)) => p.props_open = b,
                 ("bottom_open", _, Some(b)) => p.bottom_open = b,
@@ -163,6 +177,7 @@ mod tests {
         p.set(Split::Preview, 700.);
         p.left_open = false;
         p.props_open = true;
+        p.set(Split::Tree, 420.);
         assert_eq!(Panels::from_text(&p.to_text()), p);
     }
 

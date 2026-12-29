@@ -65,6 +65,21 @@ Each list item is a step. A few steps can be written bare (`- launch`); the rest
 | `start_video` | none or a name: film from here on, into its own file | `- start_video: checkout` |
 | `stop_video` | none: save the video (the end of the flow does it too) | `- stop_video` |
 | `fail`, `log` | text | `- fail: "unexpected screen"` |
+| `open_link` | a web or deep link, opened as if tapped elsewhere | `- open_link: "myapp://orders/42"` |
+| `set_location` | `{ lat, lon }`, `"lat, lon"`, or `off` for the real location again | `- set_location: { lat: 23.8103, lon: 90.4125 }` |
+| `appearance` | `dark` or `light` | `- appearance: dark` |
+| `background` | a duration (default 3s): leave the app, then bring it back as it was | `- background: 10s` |
+| `install` | a file, or `{ android: <.apk>, ios: <.app or .ipa> }`, relative to this file | `- install: { android: build/app.apk, ios: build/App.app }` |
+| `uninstall` | none (the flow's app) or an app id | `- uninstall` |
+
+### Device controls
+
+The last six steps work on Android 12 and later (emulator and phone) and on iOS simulators and
+devices with iOS 17 or later; `set_location` needs iOS 16.4 on the device. Orbit gives the real
+location back at the end of a run. `install` of an `.ipa` is for real iPhones; a simulator takes
+the `.app` folder. Wi-Fi and mobile data on or off are not steps: iOS has no way to switch them
+from a test, so a flow using them could not run on both. Turn them off by hand, or test the
+app's offline screen with a server that does not answer.
 
 ```yaml
 - if: { visible: "Welcome" }
@@ -106,6 +121,11 @@ screen is still loading, wait for the outcome first:
 ## Variables and expressions
 
 `${name}` looks up flow variables (`set`, `for_each`, `script`), then the data row, then env.
+
+Values for `${NAME}` come from, strongest first: `--env NAME=…`, shell variables `ORBIT_NAME`,
+a `.env` file, then the flow's own `env:`. The `.env` file is looked for next to the flow and in
+up to four folders above it; the nearest one is used. Lines are `NAME=value` (`#` comments,
+`export ` and quotes allowed). Keep passwords there, never in flows, and keep `.env` out of git.
 Namespaces make it explicit: `${vars.x}`, `${row.email}`, `${env.USER}`. Write `$${` for a
 literal `${`.
 

@@ -217,6 +217,28 @@ pub fn keep_selected(devices: &mut Vec<DeviceSlot>, selected: Option<&DeviceSlot
     }
 }
 
+/// How often [`warm_up`] should be repeated: well under the time after which an idle helper ends.
+pub const WARM_EVERY: Duration = Duration::from_secs(120);
+
+/// Simulators whose helper is worth starting before anyone asks: running, and not the selected
+/// one, whose screen is being read (which starts it) anyway.
+pub fn to_warm(devices: &[DeviceSlot], selected: Option<&DeviceSlot>) -> Vec<Arc<dyn Driver>> {
+    devices
+        .iter()
+        .filter(|d| d.info.platform == Platform::Ios && d.info.is_emulator && d.info.status.is_online())
+        .filter(|d| selected.is_none_or(|s| s.info.id != d.info.id))
+        .map(|d| Arc::clone(&d.driver))
+        .collect()
+}
+
+/// Get devices ready for their first run, one at a time: several starts at once would slow the
+/// computer down. A device that cannot be started says why when it is used.
+pub async fn warm_up(devices: Vec<Arc<dyn Driver>>) {
+    for d in devices {
+        let _ = d.warm_up().await;
+    }
+}
+
 /// List devices. Android problems (adb missing) come back as a message next to the devices
 /// that did work, so the window can show both.
 pub async fn list(sources: &DeviceSources) -> (Vec<DeviceSlot>, Option<String>) {
@@ -377,5 +399,25 @@ mod tests {
         let s = snapshot(Arc::new(dev), Duration::from_secs(5)).await;
         assert!(s.png.is_some());
         assert!(s.hierarchy.unwrap().nodes.iter().any(|e| e.short_id() == "username"));
+    }
+
+    #[tokio::test]
+    async fn other_running_simulators_are_warmed_up() {
+        async fn slot(id: &str, platform: Platform, is_emulator: bool, status: DeviceStatus) -> DeviceSlot {
+            let dev = orbit_mock::MockDevice::new(id).with_app(login_app());
+            let mut info = dev.device_info().await.unwrap();
+            (info.platform, info.is_emulator, info.status) = (platform, is_emulator, status);
+            DeviceSlot { driver: Arc::new(dev), info }
+        }
+        let devices = vec![
+            slot("selected", Platform::Ios, true, DeviceStatus::Online).await,
+            slot("ipad-sim", Platform::Ios, true, DeviceStatus::Online).await,
+            slot("shut-down", Platform::Ios, true, DeviceStatus::Offline).await,
+            slot("real-ipad", Platform::Ios, false, DeviceStatus::Online).await,
+            slot("phone", Platform::Android, true, DeviceStatus::Online).await,
+        ];
+        let ids = |v: Vec<Arc<dyn Driver>>| v.iter().map(|d| d.id().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(to_warm(&devices, devices.first())), ["ipad-sim"]);
+        assert_eq!(ids(to_warm(&devices, None)), ["selected", "ipad-sim"]);
     }
 }

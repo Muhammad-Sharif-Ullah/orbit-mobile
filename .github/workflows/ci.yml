@@ -70,12 +70,18 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # The emulator does not start without room for its disk (6 GB left after the build, it asks 7.4).
+      - name: Make room for the emulator
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc
+          df -h "$HOME"
       - name: Run flows on an emulator
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
           target: google_apis
           arch: x86_64
+          disk-size: 4096M
           disable-animations: true
           # bench fails if the agent does not run; its numbers are kept with the report
           # (shared CI emulators are too noisy to gate on speed; the mock bench test gates scaling).

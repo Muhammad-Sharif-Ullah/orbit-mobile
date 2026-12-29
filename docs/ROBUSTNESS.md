@@ -9,10 +9,15 @@ an Android 17 emulator.
 | Promise | How | Proof |
 | --- | --- | --- |
 | No fixed sleeps are needed | Every step that needs an element polls until it is there and the screen is still | `runner/tests/run.rs: login_passes_despite_delay_animation_and_clock` |
-| Polling does not hammer the device | Interval starts at 100 ms and backs off ×1.5 to 500 ms; once the element is found it polls fast (≥50 ms) until the screen settles | `wait.rs: backoff_is_bounded` |
+| Polling does not hammer the device | Interval starts at 100 ms and backs off ×1.5 to 500 ms; once the element is found it polls fast (every 50 ms) until the screen settles | `wait.rs: backoff_is_bounded` |
 | Clocks and spinners do not block settling | Progress bars are always ignored; a node whose text changes twice in place is learned as volatile | `wait.rs: a_ticking_clock_is_learned_and_ignored` |
 | A one-off change ("Loading…" → "Done") is waited out, not ignored | One change is not enough to call a node volatile | same test, last assertions |
+| An unchanged screen after a touch is not trusted at once | Two equal reads count only when the screen changed since the action, or 300 ms after it: before that both may show the old screen | `wait.rs: it_knows_whether_the_screen_reacted_to_the_action`, `exec.rs: poll` |
+| A permission dialog is tapped where it ends | Android's dialog slides up for about 0.45 s and holds touches back until it has arrived, so a place read on the way is wrong. Before touching one, the driver waits for window animations to end and the runner reads again | `run.rs: a_permission_dialog_is_tapped_where_it_ends` |
+| Back is not lost on a page that is still changing | Before `key: back`, a still screen is waited for when an action came before it | `run.rs: back_waits_for_the_page_to_stop_changing` |
+| Not covered: a window over a dialog | Android itself refuses touches on a permission dialog that a floating window covers. Close the floating window | none |
 | A permanent animation does not fail tests | After the settle budget (3 s) the step proceeds and logs a warning | `exec.rs: poll` |
+| A screen is not read twice for nothing | A read confirmed still less than 100 ms ago, with no action since, also serves the next step; loop rounds and `wait: settle` always read anew | `exec.rs: poll`; test `a_screen_just_confirmed_still_is_not_read_again` |
 | Android reads are already idle | `uiautomator dump` waits for idle itself, so one read counts as settled | `Driver::hierarchy_is_settled` |
 | Conditions (`if`, `when`) are fast | They read the screen once and do not wait; docs say to `wait` for outcomes first | docs/FLOW_FORMAT.md, examples/flows/login-data.yaml |
 | Typing is not lost after a screen change | A bare `type` waits for a focused text field (or a visible keyboard) | device: Settings search (it failed before the fix) |

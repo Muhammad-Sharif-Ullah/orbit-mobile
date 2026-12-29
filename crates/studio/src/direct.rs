@@ -18,6 +18,18 @@ pub enum Direct {
     HideKeyboard,
     /// Turn the screen: from upright to its side, and back.
     Rotate,
+    OpenLink(String),
+    /// A pretend position, or `None` for the real one.
+    Location(Option<(f64, f64)>),
+    /// Dark (true) or light.
+    Appearance(bool),
+    /// Leave `app` for a while, then bring it back as it was.
+    Background {
+        app: String,
+        away: Duration,
+    },
+    Install(std::path::PathBuf),
+    Uninstall(String),
 }
 
 impl Direct {
@@ -44,6 +56,13 @@ impl Direct {
             Self::Erase(_) => "erasing".into(),
             Self::HideKeyboard => "hiding the keyboard".into(),
             Self::Rotate => "turning the screen".into(),
+            Self::OpenLink(url) => format!("opening {url}"),
+            Self::Location(Some(_)) => "setting the location".into(),
+            Self::Location(None) => "giving back the real location".into(),
+            Self::Appearance(dark) => format!("switching to {} mode", if *dark { "dark" } else { "light" }),
+            Self::Background { .. } => "sending the app away and back".into(),
+            Self::Install(f) => format!("installing {}", f.display()),
+            Self::Uninstall(app) => format!("removing {app}"),
         }
     }
 }
@@ -72,6 +91,17 @@ pub async fn perform(driver: Arc<dyn Driver>, what: Direct, limit: Duration) -> 
             Direct::Erase(n) => driver.erase(n).await,
             Direct::HideKeyboard => driver.hide_keyboard().await,
             Direct::Rotate => driver.rotate().await,
+            Direct::OpenLink(url) => driver.open_link(&url).await,
+            Direct::Location(at) => driver.set_location(at).await,
+            Direct::Appearance(dark) => driver.set_appearance(dark).await,
+            Direct::Background { app, away } => {
+                driver.key(Key::Home).await?;
+                tokio::time::sleep(away).await;
+                let opts = orbit_driver::LaunchOptions { stop_first: false, ..Default::default() };
+                driver.launch_app(&app, &opts).await
+            }
+            Direct::Install(file) => driver.install_app(&file).await,
+            Direct::Uninstall(app) => driver.uninstall_app(&app).await,
         }
     });
     match done.await {
@@ -109,6 +139,35 @@ mod tests {
         assert!(
             matches!(done.as_slice(), [Action::Tap(p), Action::Swipe(f, t), Action::Key(Key::Home), Action::Rotate]
             if *p == a && *f == a && *t == b),
+            "{done:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_controls_by_hand() {
+        let dev = Arc::new(device().await);
+        let before = dev.actions().len();
+        let app = build::login_app().package;
+        for what in [
+            Direct::OpenLink("myapp://x".into()),
+            Direct::Location(Some((1.0, 2.0))),
+            Direct::Appearance(true),
+            Direct::Background { app, away: Duration::from_secs(1) },
+        ] {
+            perform(dev.clone(), what, LIMIT).await.unwrap();
+        }
+        let done = dev.actions().split_off(before);
+        assert!(
+            matches!(
+                done.as_slice(),
+                [
+                    Action::OpenLink(_),
+                    Action::Location(Some(_)),
+                    Action::Appearance(true),
+                    Action::Key(Key::Home),
+                    Action::Launch(_)
+                ]
+            ),
             "{done:?}"
         );
     }

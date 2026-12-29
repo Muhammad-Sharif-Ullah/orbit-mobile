@@ -246,6 +246,7 @@ fn result_json(r: &FlowResult, dir: &Path) -> serde_json::Value {
             "screenshot": s.screenshot.as_ref().map(|p| rel(p, dir)),
         })).collect::<Vec<_>>(),
         "artifacts": r.artifacts.iter().map(|p| rel(p, dir)).collect::<Vec<_>>(),
+        "perf": r.perf,
     })
 }
 
@@ -403,7 +404,7 @@ main{max-width:1100px;margin:0 auto;padding:24px}h1{font-size:20px;margin:0 0 4p
 .totals{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0 24px}.tile{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px;min-width:96px}
 .tile b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
 .s-passed{color:var(--pass)}.s-failed{color:var(--fail)}.s-flaky,.s-warned{color:var(--flaky)}.s-error{color:var(--err)}.s-skipped,.s-cancelled{color:var(--skip)}
-.film{display:inline-block;margin:10px 14px;font-size:12px}.film video{display:block;max-height:420px;max-width:100%;border-radius:8px;background:#000;margin-bottom:4px}details{border:1px solid var(--line);border-radius:8px;margin:8px 0;background:var(--card)}summary{cursor:pointer;padding:10px 14px;display:flex;gap:12px;align-items:baseline}
+.perf{margin:6px 14px 10px;font-size:13px}.perf ul{margin:6px 0 0;padding-left:18px}.perf .spark{display:block;width:100%;height:40px;color:var(--accent,#3b82f6);margin-top:6px}.film{display:inline-block;margin:10px 14px;font-size:12px}.film video{display:block;max-height:420px;max-width:100%;border-radius:8px;background:#000;margin-bottom:4px}details{border:1px solid var(--line);border-radius:8px;margin:8px 0;background:var(--card)}summary{cursor:pointer;padding:10px 14px;display:flex;gap:12px;align-items:baseline}
 summary .name{font-weight:600;flex:1}.badge{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.03em}
 .msg{margin:0 14px 10px;padding:8px 10px;border-left:3px solid var(--fail);background:var(--bg);white-space:pre-wrap;font-family:ui-monospace,Menlo,monospace;font-size:12px}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:4px 14px;border-top:1px solid var(--line);vertical-align:top}
@@ -522,6 +523,9 @@ pub fn html(summary: &Summary, meta: &RunMeta, dir: &Path) -> String {
                     "<figure class=\"film\"><video src=\"{src}\" controls preload=\"metadata\"></video><figcaption><a href=\"{src}\">{name}</a></figcaption></figure>"
                 );
             }
+            if let Some(p) = &r.perf {
+                perf_html(&mut h, p);
+            }
             let m = &r.metrics;
             let _ = write!(
                 h,
@@ -536,6 +540,67 @@ pub fn html(summary: &Summary, meta: &RunMeta, dir: &Path) -> String {
     let _ =
         writeln!(h, "<p class=\"mute\" style=\"margin-top:32px\">{}</p></main></body></html>", escape(&meta.command));
     h
+}
+
+/// Memory over time as a small line, and the findings under it.
+fn perf_html(h: &mut String, p: &orbit_runner::perf::PerfSummary) {
+    use orbit_runner::perf::{bytes, mb, step_cost};
+    let _ = write!(
+        h,
+        "<div class=\"perf\"><b>Performance</b> · memory {} → {} (peak {}) · CPU peak {:.0}% · data {} in, {} out",
+        mb(p.memory_start),
+        mb(p.memory_end),
+        mb(p.memory_peak),
+        p.cpu_peak,
+        bytes(p.bytes_in),
+        bytes(p.bytes_out)
+    );
+    if p.frames > 0 {
+        let _ = write!(h, " · {} frames, {} janky", p.frames, p.janky);
+    }
+    if p.samples.len() > 1 {
+        let (lo, hi) = p.samples.iter().fold((u64::MAX, 0), |(lo, hi), s| (lo.min(s.memory), hi.max(s.memory)));
+        let span = (hi - lo).max(1) as f64;
+        let last = p.samples.last().map_or(1, |s| s.at_ms.max(1)) as f64;
+        let points: Vec<String> = p
+            .samples
+            .iter()
+            .map(|s| format!("{:.1},{:.1}", s.at_ms as f64 / last * 600.0, 38.0 - (s.memory - lo) as f64 / span * 34.0))
+            .collect();
+        let _ = write!(
+            h,
+            "<svg viewBox=\"0 0 600 40\" preserveAspectRatio=\"none\" class=\"spark\"><title>memory over the run</title><polyline fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/></svg>",
+            points.join(" ")
+        );
+    }
+    let mut items = Vec::new();
+    for l in &p.leaks {
+        items.push(format!(
+            "<li class=\"s-failed\">Possible leak: step {} {} grew {} on each of {} passes</li>",
+            escape(&l.path),
+            escape(&l.label),
+            mb(l.per_pass),
+            l.passes
+        ));
+    }
+    for (title, list) in [
+        ("Slowest", p.slowest(3)),
+        ("Most memory", p.memory_growth(3)),
+        ("Most data", p.heaviest_data(3)),
+        ("Janky", p.jankiest(3)),
+    ] {
+        if !list.is_empty() {
+            let steps: Vec<String> = list
+                .iter()
+                .map(|s| format!("{} {} ({})", escape(&s.path), escape(&s.label), escape(&step_cost(s))))
+                .collect();
+            items.push(format!("<li>{title}: {}</li>", steps.join("; ")));
+        }
+    }
+    for m in &p.missing {
+        items.push(format!("<li class=\"mute\">Not measured: {}</li>", escape(m)));
+    }
+    let _ = write!(h, "<ul>{}</ul></div>", items.concat());
 }
 
 #[cfg(test)]

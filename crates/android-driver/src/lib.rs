@@ -12,8 +12,10 @@
 
 pub mod agent;
 mod film;
+pub mod perf;
 mod text;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -68,6 +70,10 @@ pub struct AndroidDriver {
     /// The person's own rotation settings (`accelerometer_rotation`, `user_rotation`), kept
     /// while Orbit turns the screen and put back on close.
     rotation: Arc<tokio::sync::Mutex<Option<(String, String)>>>,
+    /// Orbit set a pretend location, to be removed on close.
+    location_set: Arc<AtomicBool>,
+    /// The screen layer an app's frames were last read from.
+    layer: Arc<tokio::sync::Mutex<Option<(String, String)>>>,
 }
 
 impl AndroidDriver {
@@ -89,6 +95,8 @@ impl AndroidDriver {
                 active: AtomicBool::new(false),
             }),
             rotation: Arc::default(),
+            location_set: Arc::default(),
+            layer: Arc::default(),
         }
     }
 
@@ -171,12 +179,61 @@ impl AndroidDriver {
         self.adb.shell(self.serial(), cmd, timeout).await.map_err(|e| self.map(op, e))
     }
 
+    /// Recent frames of `app`'s screen layer. The layer is looked up again when it shows none.
+    async fn frames(&self, app: &str) -> Option<orbit_driver::Frames> {
+        let read = |name: String| async move {
+            let out = self
+                .sh("performance", &format!("dumpsys SurfaceFlinger --latency {}", shell_quote(&name)), SHORT)
+                .await
+                .ok()?;
+            perf::latency(&out)
+        };
+        let known = self.layer.lock().await.clone().filter(|(a, _)| a == app).map(|(_, l)| l);
+        if let Some(name) = known
+            && let Some((refresh, presents)) = read(name).await
+            && !presents.is_empty()
+        {
+            return Some(orbit_driver::Frames { refresh_ns: refresh, presents });
+        }
+        let list = self.sh("performance", "dumpsys SurfaceFlinger --list", SHORT).await.ok()?;
+        let mut best: Option<(String, u64, Vec<i64>)> = None;
+        for name in perf::layers(&list, app).into_iter().take(4) {
+            if let Some((refresh, presents)) = read(name.clone()).await
+                && best.as_ref().is_none_or(|b| presents.len() > b.2.len())
+            {
+                best = Some((name, refresh, presents));
+            }
+        }
+        let (name, refresh, presents) = best?;
+        *self.layer.lock().await = Some((app.to_string(), name));
+        Some(orbit_driver::Frames { refresh_ns: refresh, presents })
+    }
+
     async fn ensure_installed(&self, app: &str) -> Result<()> {
         let out = self.sh("launch", &format!("pm path {} 2>/dev/null || true", shell_quote(app)), SHORT).await?;
         if out.trim().is_empty() {
             return Err(DriverError::AppNotInstalled { device: self.id.clone(), app: app.to_string() });
         }
         Ok(())
+    }
+
+    /// Back to "never asked": revoked, and the "the person decided" flags gone.
+    async fn reset_permissions(&self, app: &str) {
+        let Ok(dump) = self.sh("permissions", &format!("dumpsys package {}", shell_quote(app)), LONG).await else {
+            return;
+        };
+        let script: Vec<String> = runtime_permissions(&dump)
+            .iter()
+            .map(|p| {
+                let (a, p) = (shell_quote(app), shell_quote(p));
+                format!(
+                    "pm revoke {a} {p} 2>/dev/null; pm clear-permission-flags {a} {p} user-set user-fixed 2>/dev/null"
+                )
+            })
+            .collect();
+        if !script.is_empty() {
+            let _ = self.sh("permissions", &format!("{}; true", script.join("; ")), LONG).await;
+        }
     }
 
     async fn set_permissions(&self, app: &str, mode: PermissionMode) -> Result<()> {
@@ -192,10 +249,32 @@ impl AndroidDriver {
         }
         // One round trip for all permissions; individual failures (non-runtime permissions)
         // are expected and ignored.
-        let script: Vec<String> =
-            perms.iter().map(|p| format!("pm {verb} {} {} 2>/dev/null", shell_quote(app), shell_quote(p))).collect();
-        self.sh("permissions", &format!("{}; true", script.join("; ")), LONG).await.map(|_| ())
+        // Some phones (OPPO, realme, OnePlus, Xiaomi) refuse grants over USB until a developer
+        // option is turned on: say so instead of reporting a launch that granted nothing.
+        let script: Vec<String> = perms
+            .iter()
+            .map(|p| {
+                format!(
+                    "pm {verb} {} {} 2>&1 | grep -q GRANT_RUNTIME_PERMISSIONS && echo BLOCKED",
+                    shell_quote(app),
+                    shell_quote(p)
+                )
+            })
+            .collect();
+        let out = self.sh("permissions", &format!("{}; true", script.join("; ")), LONG).await?;
+        if blocked(&out) {
+            return Err(DriverError::Unsupported { op: "launch permissions".into(), detail: BLOCKED_HINT.into() });
+        }
+        Ok(())
     }
+}
+
+/// What to do when the phone refuses to grant permissions over USB.
+const BLOCKED_HINT: &str = "this phone does not let USB grant permissions. In Settings › Developer options, turn on \"Disable permission monitoring\" (OPPO, realme, OnePlus) or \"USB debugging (Security settings)\" (Xiaomi), then run again; or use `permissions: keep` and tap \"Allow\" in the flow";
+
+/// Whether a grant script's output says the phone refused.
+fn blocked(out: &str) -> bool {
+    out.lines().any(|l| l.trim() == "BLOCKED")
 }
 
 /// Map adb failures to driver errors.
@@ -631,6 +710,11 @@ impl Driver for AndroidDriver {
         prep.push(format!("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {q} | tail -n 1"));
         let activity = self.sh("launch", &prep.join("; "), LONG).await?;
         let activity = activity.lines().last().unwrap_or("").trim().to_string();
+        // `pm clear` keeps the permissions the person gave: a fresh start should ask again, like
+        // a new install. Best effort: phones that refuse USB grants refuse this too.
+        if options.clear_state && options.permissions == PermissionMode::Keep {
+            self.reset_permissions(app).await;
+        }
         self.set_permissions(app, options.permissions).await?;
         let mut cmd = if activity.contains('/') {
             // Start it the way the launcher does. For a fresh start, also clear the task:
@@ -684,6 +768,153 @@ impl Driver for AndroidDriver {
         orbit_driver::detect_android_alert(hierarchy)
     }
 
+    async fn finish_window_animations(&self) -> Result<bool> {
+        if !matches!(self.agent("wait for windows", "STILL", SHORT).await, Ok(Some(_))) {
+            // An older Android cannot say: a dialog slides in for just under half a second.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        Ok(true)
+    }
+
+    async fn open_link(&self, url: &str) -> Result<()> {
+        if url.trim().is_empty() {
+            return Err(DriverError::InvalidInput(
+                "open_link needs a link, like https://example.com or myapp://home".into(),
+            ));
+        }
+        let out = self
+            .sh("open_link", &format!("am start -a android.intent.action.VIEW -d {}", shell_quote(url)), LONG)
+            .await?;
+        if out.contains("Error") {
+            return Err(DriverError::Command {
+                device: self.id.clone(),
+                op: "open_link".into(),
+                detail: format!(
+                    "no app opens {url}: {}. Check the link, and that the app that handles it is installed",
+                    out.lines().filter(|l| l.contains("Error")).collect::<Vec<_>>().join("; ")
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    async fn set_location(&self, at: Option<(f64, f64)>) -> Result<()> {
+        let Some((lat, lon)) = at else {
+            if self.location_set.swap(false, Ordering::SeqCst) {
+                self.sh(
+                    "set_location",
+                    "cmd location providers remove-test-provider gps; appops set com.android.shell android:mock_location default",
+                    SHORT,
+                )
+                .await?;
+            }
+            return Ok(());
+        };
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return Err(DriverError::InvalidInput(format!(
+                "location {lat}, {lon} is not on Earth: latitude goes from -90 to 90, longitude from -180 to 180"
+            )));
+        }
+        // The shell pretends to be a location app: Android 12 and later.
+        let script = format!(
+            "appops set com.android.shell android:mock_location allow && \
+             cmd location providers add-test-provider gps 2>/dev/null; \
+             cmd location providers set-test-provider-enabled gps true && \
+             cmd location providers set-test-provider-location gps --location {lat},{lon} && echo ORBIT_OK"
+        );
+        let out = self.sh("set_location", &script, SHORT).await?;
+        if out.contains("ORBIT_OK") {
+            self.location_set.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        Err(DriverError::Unsupported {
+            op: "set_location".into(),
+            detail: format!(
+                "this Android cannot pretend a location from the shell ({}). It needs Android 12 or later",
+                out.lines().last().unwrap_or("no answer").trim()
+            ),
+        })
+    }
+
+    async fn set_appearance(&self, dark: bool) -> Result<()> {
+        let want = if dark { "yes" } else { "no" };
+        let out = self.sh("appearance", &format!("cmd uimode night {want}"), SHORT).await?;
+        if out.contains(&format!("Night mode: {want}")) {
+            return Ok(());
+        }
+        Err(DriverError::Unsupported {
+            op: "appearance".into(),
+            detail: format!("this Android has no dark mode to switch ({}). It came with Android 10", out.trim()),
+        })
+    }
+
+    async fn install_app(&self, file: &Path) -> Result<()> {
+        if file.extension().is_none_or(|e| !e.eq_ignore_ascii_case("apk")) {
+            return Err(DriverError::InvalidInput(format!(
+                "{} is not an Android app: install takes an .apk file",
+                file.display()
+            )));
+        }
+        if !file.is_file() {
+            return Err(DriverError::InvalidInput(format!("{} does not exist: check the path", file.display())));
+        }
+        self.adb.install(self.serial(), file).await.map_err(|e| self.map("install", e))
+    }
+
+    async fn uninstall_app(&self, app: &str) -> Result<()> {
+        check_package(app)?;
+        let out =
+            self.adb.run(&["-s", self.serial(), "uninstall", app], LONG).await.map_err(|e| self.map("uninstall", e))?;
+        if out.contains("Success") {
+            return Ok(());
+        }
+        Err(DriverError::AppNotInstalled { device: self.id.clone(), app: app.into() })
+    }
+
+    async fn app_stats(&self, app: &str) -> Result<orbit_driver::AppStats> {
+        check_package(app)?;
+        let q = shell_quote(app);
+        // One round trip for everything but frames. Sections are split by a marker line.
+        let script = format!(
+            "pid=$(pidof {q} | cut -d' ' -f1); if [ -z \"$pid\" ]; then echo ORBIT_NOPID; exit 0; fi; \
+             cat /proc/$pid/stat; echo ORBIT_SPLIT; getconf CLK_TCK 2>/dev/null || echo 100; echo ORBIT_SPLIT; \
+             uid=$(stat -c %u /proc/$pid); echo $uid; echo ORBIT_SPLIT; \
+             dumpsys meminfo $pid | grep -m2 -E 'TOTAL PSS:|^ *TOTAL '; echo ORBIT_SPLIT; \
+             dumpsys netstats | grep -A100000 'mAppUidStatsMap:$' | grep -m3 -E 'mAppUidStatsMap:$|uid rxBytes|^ *'$uid' '; echo ORBIT_SPLIT; \
+             grep ' '$uid' ' /proc/net/xt_qtaguid/stats 2>/dev/null; true"
+        );
+        let out = self.sh("performance", &script, LONG).await?;
+        if out.contains("ORBIT_NOPID") {
+            return Err(DriverError::Command {
+                device: self.id.clone(),
+                op: "performance".into(),
+                detail: format!("{app} is not running. Start it (a `launch` step) to measure it"),
+            });
+        }
+        let parts: Vec<&str> = out.split("ORBIT_SPLIT").collect();
+        let part = |i: usize| parts.get(i).copied().unwrap_or("");
+        let tps = part(1).trim().parse().unwrap_or(100);
+        let uid: Option<u32> = part(2).trim().parse().ok();
+        let mut stats = orbit_driver::AppStats {
+            cpu_time: perf::cpu_time(part(0), tps).unwrap_or_default(),
+            memory: perf::memory_pss(part(3)).unwrap_or(0),
+            ..Default::default()
+        };
+        let net = uid.and_then(|u| perf::uid_bytes(part(4), u).or_else(|| perf::qtaguid_bytes(part(5), u)));
+        match net {
+            Some((rx, tx)) => {
+                stats.rx = Some(rx);
+                stats.tx = Some(tx);
+            }
+            None => stats.missing.push("network: this Android does not count bytes per app for the shell".into()),
+        }
+        stats.frames = self.frames(app).await;
+        if stats.frames.is_none() {
+            stats.missing.push("frames: no screen layer of the app was found".into());
+        }
+        Ok(stats)
+    }
+
     async fn close(&self) -> Result<()> {
         let mut state = self.agent.state.lock().await;
         if let AgentState::Running(conn) = std::mem::replace(&mut *state, AgentState::Idle) {
@@ -693,6 +924,7 @@ impl Driver for AndroidDriver {
         if let Some((auto, user)) = self.rotation.lock().await.take() {
             self.sh("rotate", &set_rotation(&auto, &user), SHORT).await?;
         }
+        self.set_location(None).await?;
         Ok(())
     }
 }
@@ -840,5 +1072,12 @@ mod tests {
             DriverError::Disconnected { .. }
         ));
         assert!(map_err(&id, "t", AdbError::Timeout { args: String::new(), after: SHORT }).is_infra());
+    }
+
+    #[test]
+    fn a_refused_grant_is_noticed() {
+        assert!(super::blocked("BLOCKED\n"));
+        assert!(!super::blocked(""));
+        assert!(super::BLOCKED_HINT.contains("Disable permission monitoring"));
     }
 }

@@ -63,6 +63,12 @@ fn tree(dir: &Path, level: usize, depth: usize, max: usize, out: &mut Vec<TreeEn
     for e in entries.flatten() {
         let p = e.path();
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // Env files hold the values flows read, so they are shown to edit; other dot files
+        // (.git, .DS_Store) are not.
+        if p.is_file() && is_env_file(&p) {
+            files.push(p);
+            continue;
+        }
         if name.starts_with('.') {
             continue;
         }
@@ -124,10 +130,26 @@ pub fn check_name(name: &str) -> FileResult<&str> {
     Ok(name)
 }
 
+/// An env file (`.env`, `.testenv`, `dev.env`): plain `NAME=value` text, not a flow.
+pub fn is_env_file(p: &Path) -> bool {
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    (name.starts_with('.') && name.contains("env") && !name.contains(".yaml") && !name.contains(".yml"))
+        || name.ends_with(".env")
+}
+
 /// A new flow file in `dir` with `text`, named `new-flow.yaml` (or the next free name).
 pub fn create_flow(dir: &Path, text: &str) -> FileResult<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let path = unique_path(dir, "new-flow", "yaml");
+    std::fs::write(&path, text).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// A new env file in `dir`: `.env` when there is none yet, else `new.env`, `new 2.env`…
+pub fn create_env(dir: &Path) -> FileResult<PathBuf> {
+    let first = dir.join(".env");
+    let path = if first.exists() { unique_path(dir, "new", "env") } else { first };
+    let text = "# Values for ${NAME} in flows: one NAME=value per line. Keep this file private.\n";
     std::fs::write(&path, text).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -142,7 +164,7 @@ pub fn create_folder(dir: &Path) -> FileResult<PathBuf> {
 /// Rename in place; a flow keeps a YAML extension when the new name has none.
 pub fn rename(path: &Path, new_name: &str) -> FileResult<PathBuf> {
     let mut name = check_name(new_name)?.to_string();
-    if path.is_file() && !(name.ends_with(".yaml") || name.ends_with(".yml")) {
+    if path.is_file() && !(name.ends_with(".yaml") || name.ends_with(".yml")) && !crate::subflow::is_env_name(&name) {
         name.push_str(".yaml");
     }
     let parent = path.parent().ok_or("this item cannot be renamed")?;
@@ -371,8 +393,17 @@ mod tests {
     fn tree_shows_flow_folders_and_empty_ones_only() {
         let dir = std::env::temp_dir().join(format!("orbit-tree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for f in ["z.yaml", "auth/login.yaml", "auth/deep/x.yaml", "src/main.rs", "a.yaml", "R.xcodeproj/x/config.yml"]
-        {
+        for f in [
+            ".env",
+            ".testenv",
+            ".hidden",
+            "z.yaml",
+            "auth/login.yaml",
+            "auth/deep/x.yaml",
+            "src/main.rs",
+            "a.yaml",
+            "R.xcodeproj/x/config.yml",
+        ] {
             let p = dir.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, "x").unwrap();
@@ -391,6 +422,8 @@ mod tests {
                 ("auth/deep/x.yaml".into(), 2, false),
                 ("auth/login.yaml".into(), 1, false),
                 ("empty".into(), 0, true),
+                (".env".into(), 0, false),
+                (".testenv".into(), 0, false),
                 ("a.yaml".into(), 0, false),
                 ("z.yaml".into(), 0, false),
             ]
@@ -417,6 +450,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&example).unwrap(), "original");
         assert_eq!(copy_for_recording(&example, "x").unwrap().file_name().unwrap(), "settings copy 2.yaml");
         assert!(copy_for_recording(&dir.join("missing/a.yaml"), "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_env_file_never_overwrites_one() {
+        let dir = std::env::temp_dir().join(format!("orbit-newenv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(create_env(&dir).unwrap(), dir.join(".env"));
+        assert_eq!(create_env(&dir).unwrap(), dir.join("new.env"));
+        let renamed = rename(&dir.join("new.env"), ".testenv").unwrap();
+        assert_eq!(renamed, dir.join(".testenv"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

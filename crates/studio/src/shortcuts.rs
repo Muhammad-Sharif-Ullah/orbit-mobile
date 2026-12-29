@@ -87,7 +87,7 @@ pub const ALL: &[Shortcut] = &[
     plain(Command::Search, Group::Window, "Search flows", "p"),
     plain(Command::Sidebar, Group::Window, "Fold the sidebar", "b"),
     plain(Command::BottomPanel, Group::Window, "Fold the bottom panel", "j"),
-    alt(Command::Properties, Group::Window, "Show or hide properties", "b"),
+    alt(Command::Properties, Group::Window, "Show or hide the Inspector", "b"),
     shift(Command::SideBySide, Group::Window, "All devices side by side", "g"),
     shift(Command::OwnWindow, Group::Window, "Device in its own window", "o"),
     plain(Command::NewFlow, Group::Flow, "New flow", "n"),

@@ -305,7 +305,9 @@
             "hide_keyboard",
             "screenshot",
             "start_video",
-            "stop_video"
+            "stop_video",
+            "background",
+            "uninstall"
           ]
         },
         {
@@ -920,6 +922,96 @@
             },
             "else": {
               "$ref": "#/$defs/steps"
+            },
+            "open_link": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ],
+              "description": "A web or deep link to open, as tapping it would: https://\u2026 or myapp://\u2026"
+            },
+            "set_location": {
+              "description": "Pretend the device is here; `off` gives back its real position. Android 12+ or an emulator; iOS 17+",
+              "oneOf": [
+                {
+                  "enum": [
+                    "off"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\s*-?\\d+(\\.\\d+)?\\s*,\\s*-?\\d+(\\.\\d+)?\\s*$"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "lat",
+                    "lon"
+                  ],
+                  "properties": {
+                    "lat": {
+                      "type": [
+                        "number",
+                        "string"
+                      ]
+                    },
+                    "lon": {
+                      "type": [
+                        "number",
+                        "string"
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "appearance": {
+              "enum": [
+                "dark",
+                "light"
+              ],
+              "description": "Dark or light appearance for the whole device"
+            },
+            "background": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/duration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Send the app away (Home) for this long (default 3s), then bring it back"
+            },
+            "install": {
+              "description": "Install an app file, relative to this flow: .apk on Android, .app (simulator) or .ipa (device) on iOS",
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "properties": {
+                    "android": {
+                      "type": "string"
+                    },
+                    "ios": {
+                      "type": "string"
+                    }
+                  }
+                }
+              ]
+            },
+            "uninstall": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Remove an app; the flow's app when empty"
             }
           },
           "oneOf": [
@@ -1056,6 +1148,36 @@
             {
               "required": [
                 "log"
+              ]
+            },
+            {
+              "required": [
+                "open_link"
+              ]
+            },
+            {
+              "required": [
+                "set_location"
+              ]
+            },
+            {
+              "required": [
+                "appearance"
+              ]
+            },
+            {
+              "required": [
+                "background"
+              ]
+            },
+            {
+              "required": [
+                "install"
+              ]
+            },
+            {
+              "required": [
+                "uninstall"
               ]
             }
           ]

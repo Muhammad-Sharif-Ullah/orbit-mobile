@@ -34,6 +34,7 @@
 import AVFoundation
 import Foundation
 import Network
+import CoreLocation
 import XCTest
 
 final class OrbitRunner: XCTestCase {
@@ -46,6 +47,9 @@ final class OrbitRunner: XCTestCase {
         // If Orbit is killed outright it cannot say /quit: end after this long without requests.
         let idle = TimeInterval(env["ORBIT_IDLE_SECS"] ?? "") ?? 300
         let host = env["ORBIT_HOST"].flatMap { $0.isEmpty ? nil : $0 } ?? "127.0.0.1"
+        if env["ORBIT_IOS_WAIT_IDLE"] != "1" {
+            OrbitRunner.skipIdleWait()
+        }
         let server = try Server(host: host, port: port)
         server.start()
         print("ORBIT_IOS_READY \(portText)")
@@ -60,6 +64,29 @@ final class OrbitRunner: XCTestCase {
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
         }
+    }
+
+    /// Before each read of the screen and each touch, XCTest waits until the app is idle: no
+    /// animation and a quiet main loop. An app that keeps drawing (Flutter, a spinner, a moving
+    /// banner) is never idle, so every call waits for XCTest's timeout, about 3 s. Orbit checks
+    /// itself that the screen has settled, so the wait is switched off here (as WebDriverAgent
+    /// does). `ORBIT_IOS_WAIT_IDLE=1` keeps it. Private methods: if a later Xcode renames them,
+    /// nothing is changed and only the speed is lost.
+    static func skipIdleWait() {
+        guard let process = NSClassFromString("XCUIApplicationProcess") else { return }
+        var skipped: [String] = []
+        let two: @convention(block) (AnyObject, Bool, Bool) -> Void = { _, _, _ in }
+        let three: @convention(block) (AnyObject, Bool, AnyObject?, Bool) -> Void = { _, _, _, _ in }
+        let blocks: [(String, Any)] = [
+            ("waitForQuiescenceIncludingAnimationsIdle:isPreEvent:", two),
+            ("waitForQuiescenceIncludingAnimationsIdle:usingActivity:isPreEvent:", three),
+        ]
+        for (name, block) in blocks {
+            guard let m = class_getInstanceMethod(process, NSSelectorFromString(name)) else { continue }
+            method_setImplementation(m, imp_implementationWithBlock(block))
+            skipped.append(name)
+        }
+        print("ORBIT_IOS_IDLE_WAIT_OFF: \(skipped.joined(separator: ", "))")
     }
 }
 
@@ -184,8 +211,10 @@ final class Server {
                     let owner = XCUIApplication(bundleIdentifier: host)
                     // Asking an app that is not in front for its alerts is slow.
                     guard host == "com.apple.springboard" || owner.state == .runningForeground else { continue }
-                    let alert = owner.alerts.firstMatch
-                    if alert.exists, let alertSnap = try? alert.snapshot() {
+                    // One snapshot, searched here. `owner.alerts.firstMatch.exists` asks every
+                    // element for its type, and on an iPad SpringBoard holds elements of the
+                    // pointer service that never answer: about 2.7 s per read.
+                    if let hostSnap = try? owner.snapshot(), let alertSnap = Server.firstAlert(hostSnap) {
                         Server.node(&out, alertSnap, index: 1, bundle: host, depth: 0)
                         break
                     }
@@ -228,11 +257,28 @@ final class Server {
             case "back":
                 // iOS has no back key: use the navigation bar's back button, like a person would.
                 // Right after a tap the new screen may still be sliding in: wait for its bar.
-                let button = app(q).navigationBars.firstMatch.buttons.firstMatch
-                guard button.waitForExistence(timeout: 3) else {
-                    throw Failure(description: "there is no back button on this screen")
+                let a = app(q)
+                let bar = a.navigationBars.firstMatch.buttons.firstMatch
+                // Apps that draw their own bar (Flutter, React Native): a button near the top
+                // whose id or label says back.
+                let says = NSPredicate(format: "identifier CONTAINS[c] 'back' OR label CONTAINS[c] 'back'")
+                let top = a.frame.height * 0.25
+                let own = { a.buttons.matching(says).allElementsBoundByIndex.first(where: { $0.isHittable && $0.frame.minY < top }) }
+                // Look now, then once more after the new screen has had time to slide in.
+                for wait in [0.0, 1.5] {
+                    if bar.waitForExistence(timeout: wait) {
+                        bar.tap()
+                        return ""
+                    }
+                    if let button = own() {
+                        button.tap()
+                        return ""
+                    }
                 }
-                button.tap()
+                // Otherwise the swipe from the left edge that goes back in most iOS apps.
+                let from = a.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+                let to = a.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5))
+                from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0)
             case "enter":
                 app(q).typeText("\n")
             case "delete":
@@ -286,6 +332,22 @@ final class Server {
             let picture = XCUIScreen.main.screenshot().image.size
             let onSide = now.isLandscape || (!now.isPortrait && picture.width > picture.height)
             XCUIDevice.shared.orientation = onSide ? .portrait : .landscapeLeft
+            return ""
+        case "/open":
+            guard let raw = q["url"], let url = URL(string: raw), url.scheme != nil else {
+                throw Failure(description: "open_link needs a full link with its scheme, like https://example.com or myapp://home")
+            }
+            XCUIDevice.shared.system.open(url)
+            return ""
+        case "/location":
+            if let lat = Double(q["lat"] ?? ""), let lon = Double(q["lon"] ?? "") {
+                XCUIDevice.shared.location = XCUILocation(location: CLLocation(latitude: lat, longitude: lon))
+            } else {
+                XCUIDevice.shared.location = nil
+            }
+            return ""
+        case "/appearance":
+            XCUIDevice.shared.appearance = q["dark"] == "1" ? .dark : .light
             return ""
         case "/screenshot":
             return XCUIScreen.main.screenshot().pngRepresentation.base64EncodedString()
@@ -430,6 +492,18 @@ final class Server {
         let key = "hasKeyboardFocus"
         guard let o = s as? NSObject, o.responds(to: NSSelectorFromString(key)) else { return false }
         return (o.value(forKey: key) as? Bool) ?? false
+    }
+
+    /// The first alert in a snapshot, near the top first (alerts sit a few levels down).
+    static func firstAlert(_ root: XCUIElementSnapshot) -> XCUIElementSnapshot? {
+        var level = [root]
+        for _ in 0..<8 where !level.isEmpty {
+            if let hit = level.first(where: { $0.elementType == .alert }) {
+                return hit
+            }
+            level = level.flatMap { $0.children }
+        }
+        return nil
     }
 
     static func node(_ out: inout String, _ s: XCUIElementSnapshot, index: Int, bundle: String, depth: Int) {

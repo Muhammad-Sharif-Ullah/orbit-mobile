@@ -17,9 +17,12 @@ case $system in
     app="$dir/Orbit.app/Contents"
     mkdir -p "$app/MacOS" "$app/Resources"
     cp "$bin/orbit" "$dir/"
-    cp "$bin/orbit-desktop" "$app/MacOS/"
+    # Also inside the app, from where Settings › Command line installs it.
+    cp "$bin/orbit" "$bin/orbit-desktop" "$app/MacOS/"
     cp apps/desktop/assets/orbit.icns "$app/Resources/"
     sed "s/VERSION/$version/" packaging/macos/Info.plist > "$app/Info.plist"
+    # Inside first: programs built for Intel come unsigned, and the app cannot be signed around them.
+    codesign --force --sign - "$app/MacOS/orbit"
     codesign --force --sign - "$dir/Orbit.app"
     (cd dist && rm -f "$name.zip" && ditto -c -k --keepParent "$name" "$name.zip")
     # The installer: a window in which to drag Orbit to Applications (pip install dmgbuild).
@@ -37,6 +40,9 @@ case $system in
     tar -C dist -czf "dist/$name.tar.gz" "$name" ;;
   *) echo "unknown system $system" >&2; exit 2 ;;
 esac
+
+# The installers of the `orbit` command, attached to every release (the same for all systems).
+cp packaging/install/install.sh packaging/install/install.ps1 dist/
 
 # The `orbit` command alone, for servers and CI.
 cli="orbit-cli-$version-$system"

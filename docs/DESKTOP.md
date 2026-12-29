@@ -102,8 +102,38 @@ the next start, and so is what is folded.
   app's name) is never used as the target, since tapping it taps its middle. Drags that
   start at a screen edge keep their exact points (`swipe: { from, to }`), so pulling down
   the notification shade or swiping up from the home bar replays as done.
-- **Properties:** the element under the pointer (or picked): suggested selector, ID,
-  accessibility ID, hint, text, class, bounds, state; Tap, Copy selector, Assert visible.
+- **Inspector** (the right panel, ⌥⌘B): the whole screen tree on top,
+  the picked element below (suggested selector, ID, accessibility ID, hint, text, class, bounds,
+  state; Tap, Copy selector, Assert visible); drag the line between them. Close the details with
+  their ×, Escape (in the tree or in Inspect) or a second click on the picked row; with nothing
+  picked or under the pointer, the tree takes the whole panel.
+  - **Tree:** hover a row to outline it on the picture, click to pick it; a click on the picture
+    (Inspect) opens the tree down to that element. Arrow keys move and fold, Escape clears the
+    pick. Dots: green has an ID, blue only text or a label, grey nothing to find it by.
+  - Chains of empty containers (Flutter has many) fold into one row, `Other ×7 (empty
+    containers)`: double-click it to see each. Empty containers with nothing inside, and
+    off-screen elements, are left out; the second switch shows everything.
+  - **Filter** by ID, text, label, hint or class: matches stay with the elements above them.
+  - **Outline all** (the first switch, or ◎ above the picture in Inspect) draws every element's
+    box, coloured like the dots. Text on the picture with no box around it is not in the tree
+    at all: the app gives it no semantics, so no tool can read it (VoiceOver neither).
+  - **Missing labels:** what a person can tap or see (tappable, or a picture or text) with no
+    ID and no label. Copy for developers gives the list with the fix for Android, iOS and
+    Flutter (`Semantics(identifier: …, label: …)`). `orbit inspect --missing-labels` prints
+    the same.
+  - Copy the tree as text with the third switch; Refresh reads the screen again (it says when
+    the picture changed since).
+- **Device actions** (the sliders button beside the picture): open a link, set or clear a
+  location, dark or light mode, send the app to the background for 5 s, install an app (a file
+  or `.app` folder), uninstall the app in front. In Record each becomes a step; otherwise it is
+  done at once. While typing a flow, the same steps come with a ready value
+  (`set_location: { lat: 23.8103, lon: 90.4125 }`).
+- **Performance** (the pulse button beside the picture): CPU, memory, data and frames of the app
+  in front, read once a second, with a line for the last two minutes. Memory turns orange when
+  it keeps growing. While it is open, Run Test measures too, and the findings (possible leaks
+  in loops, slowest steps, steps that used the most memory or data, janky steps) show under the
+  charts and in Output. A measure the device cannot give shows "—" with the reason: frames on a
+  simulator, for example.
 - **Bottom panel:** Output, Test Steps, Results; click a line to
   pick it (shift-click or drag for more, ⌘A for all) and copy it with ⌘C or the button that shows
   on it; the copy button in the corner copies the whole tab; click the active tab (or ▾) to fold it.
@@ -216,3 +246,19 @@ Every action of the window has a key; **Settings › Keyboard shortcuts** lists 
 the window itself uses (`studio::shortcuts`). On Windows and Linux, Ctrl takes the place of ⌘.
 In the Output panel, a click on a saved picture or video opens it, and **Show in folder** shows
 where it is. Only files Orbit saved in this session are links.
+
+## The command line
+
+**Settings › Command line** shows whether the `orbit` command is installed and which version.
+**Install** or **Update** puts the copy that comes with the app in place: over the one found when
+that folder is the person's, else in `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\Orbit`),
+and on PATH (a line marked "added by the Orbit installer" in the shell's start file; on Windows
+the user's PATH). The card also shows the one-line installer, `packaging/install/install.sh` and
+`install.ps1`, which every release carries; `orbit update` runs it.
+**Uninstall** (or `orbit uninstall`) removes the program and the PATH line again.
+
+## About
+
+The About page is `apps/desktop/assets/about.md`: headings (`#`, `##`), paragraphs and list items,
+and links written `- [label](https://…)`, shown with a GitHub, LinkedIn or web icon. `{version}`
+becomes the app's version. Edit the file and build again to change the page.

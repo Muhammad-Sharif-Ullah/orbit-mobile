@@ -259,6 +259,35 @@ pub fn detect_android_alert(h: &Hierarchy) -> Option<SystemAlert> {
 
 pub type Result<T, E = DriverError> = std::result::Result<T, E>;
 
+fn unsupported(op: &str) -> DriverError {
+    DriverError::Unsupported { op: op.into(), detail: "this device type cannot do it".into() }
+}
+
+/// One reading of an app's work. Counters only grow while the app runs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AppStats {
+    /// CPU time used since the app started, all cores together.
+    pub cpu_time: Duration,
+    /// Memory the system counts against the app, in bytes (Android: PSS; iOS: footprint).
+    pub memory: u64,
+    /// Bytes received and sent since some point before (per app); `None` when not measurable.
+    pub rx: Option<u64>,
+    pub tx: Option<u64>,
+    /// Frames the app showed recently, when the device can say.
+    pub frames: Option<Frames>,
+    /// Why a measure is missing, for the person (one line each).
+    pub missing: Vec<String>,
+}
+
+/// When recent frames reached the screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Frames {
+    /// The screen's refresh period in nanoseconds (16,666,666 at 60 Hz).
+    pub refresh_ns: u64,
+    /// Present times in nanoseconds, oldest first; the same frame may be in the next reading.
+    pub presents: Vec<i64>,
+}
+
 /// A video being recorded. Dropping it stops the recording and throws it away.
 #[async_trait]
 pub trait Film: Send + Sync {
@@ -286,6 +315,12 @@ pub trait Driver: Send + Sync {
     async fn device_info(&self) -> Result<DeviceInfo>;
 
     async fn health(&self) -> Result<Health>;
+
+    /// Start what the first call would otherwise wait for (the iOS helper takes 10-20 s), and
+    /// keep it from ending itself while idle. Does nothing where there is nothing to start.
+    async fn warm_up(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// The current element tree.
     async fn hierarchy(&self) -> Result<Hierarchy>;
@@ -345,6 +380,38 @@ pub trait Driver: Send + Sync {
         Err(DriverError::Unsupported { op: "rotate".into(), detail: "turn the device by hand".into() })
     }
 
+    /// Open a link (a web address or the app's own deep link) the way tapping it would.
+    async fn open_link(&self, _url: &str) -> Result<()> {
+        Err(unsupported("open a link"))
+    }
+
+    /// Pretend the device is at `(latitude, longitude)`, or `None` to use its real position.
+    /// A driver that set one puts the real position back in [`Driver::close`].
+    async fn set_location(&self, _at: Option<(f64, f64)>) -> Result<()> {
+        Err(unsupported("set the location"))
+    }
+
+    /// Switch the whole device to dark or light appearance.
+    async fn set_appearance(&self, _dark: bool) -> Result<()> {
+        Err(unsupported("change the appearance"))
+    }
+
+    /// Install an app from a file on this computer (Android `.apk`; iOS `.app`, or `.ipa` on a
+    /// real device). An installed app is replaced, keeping its data.
+    async fn install_app(&self, _file: &Path) -> Result<()> {
+        Err(unsupported("install an app"))
+    }
+
+    async fn uninstall_app(&self, _app: &str) -> Result<()> {
+        Err(unsupported("remove an app"))
+    }
+
+    /// How hard `app` works now: counters since it started, for [`AppStats`]' users to turn
+    /// into rates. Fails when the app is not running.
+    async fn app_stats(&self, _app: &str) -> Result<AppStats> {
+        Err(unsupported("performance"))
+    }
+
     /// A PNG of the screen.
     async fn screenshot(&self) -> Result<Vec<u8>>;
 
@@ -368,6 +435,12 @@ pub trait Driver: Send + Sync {
     /// Recognise a crash, ANR or permission dialog in a hierarchy this driver produced.
     /// Platform knowledge (resource ids of system dialogs) stays in the driver.
     fn detect_alert(&self, hierarchy: &Hierarchy) -> Option<SystemAlert>;
+
+    /// Wait until no window slides or fades any more. The runner asks before it touches a system
+    /// dialog. True: elements may have moved since the last read, so read again before touching.
+    async fn finish_window_animations(&self) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Release everything this driver holds on the device and host (forwards, agents).
     async fn close(&self) -> Result<()> {

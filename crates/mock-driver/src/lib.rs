@@ -94,6 +94,9 @@ pub struct Faults {
     pub disconnect_after: Option<u64>,
     /// Fail exactly these call numbers (1-based) with a transient error. Deterministic flakiness.
     pub fail_calls: Vec<u64>,
+    /// A permission dialog slides up for this long after it was first read. As on Android, it is
+    /// read lower than where it ends, and a tap is held back until it has arrived.
+    pub dialog_slides_for: Duration,
 }
 
 /// One thing a test did to the device, for assertions.
@@ -111,6 +114,11 @@ pub enum Action {
     HideKeyboard,
     Rotate,
     Finger(orbit_driver::FingerPhase, f32, f32),
+    OpenLink(String),
+    Location(Option<(f64, f64)>),
+    Appearance(bool),
+    Install(std::path::PathBuf),
+    Uninstall(String),
 }
 
 #[derive(Debug, Default)]
@@ -121,6 +129,8 @@ struct State {
     /// A transition that has fired but whose screen is not visible yet.
     pending: Option<(String, Instant, u32)>,
     animate_left: u32,
+    /// When a system dialog on the screen was first read.
+    dialog_since: Option<Instant>,
     /// Text typed into fields, keyed by (screen, element index).
     typed: HashMap<(String, usize), String>,
     focused: Option<usize>,
@@ -128,6 +138,8 @@ struct State {
     tick: u64,
     log: Vec<Action>,
     reads: u64,
+    /// The app sent away with Home, still on its screen.
+    backgrounded: Option<String>,
 }
 
 /// A fake device.
@@ -245,6 +257,10 @@ impl MockDevice {
     }
 
     /// The hierarchy as the device would show it right now.
+    fn slide_left(&self, st: &State) -> Duration {
+        st.dialog_since.map_or(Duration::ZERO, |t| self.faults.dialog_slides_for.saturating_sub(t.elapsed()))
+    }
+
     fn render(&self, st: &mut State) -> Hierarchy {
         settle_pending(st);
         st.tick += 1;
@@ -389,11 +405,23 @@ impl Driver for MockDevice {
         self.call("hierarchy").await?;
         let mut st = self.lock();
         st.reads += 1;
-        Ok(self.render(&mut st))
+        let mut h = self.render(&mut st);
+        st.dialog_since = match orbit_driver::detect_android_alert(&h) {
+            Some(_) => st.dialog_since.or_else(|| Some(Instant::now())),
+            None => None,
+        };
+        if !self.slide_left(&st).is_zero() {
+            for e in &mut h.nodes {
+                let b = e.bounds;
+                e.bounds = Bounds::new(b.left, b.top + 270, b.right, b.bottom + 270);
+            }
+        }
+        Ok(h)
     }
 
     async fn tap(&self, at: Point) -> Result<()> {
         self.call("tap").await?;
+        self.finish_window_animations().await?;
         let mut st = self.lock();
         st.log.push(Action::Tap(at));
         let h = self.render(&mut st);
@@ -469,7 +497,7 @@ impl Driver for MockDevice {
             }
         }
         if key == Key::Home {
-            st.foreground = None;
+            st.backgrounded = st.foreground.take();
         }
         Ok(())
     }
@@ -499,6 +527,60 @@ impl Driver for MockDevice {
         Ok(())
     }
 
+    async fn open_link(&self, url: &str) -> Result<()> {
+        self.call("open_link").await?;
+        self.lock().log.push(Action::OpenLink(url.to_string()));
+        Ok(())
+    }
+
+    async fn set_location(&self, at: Option<(f64, f64)>) -> Result<()> {
+        self.call("set_location").await?;
+        self.lock().log.push(Action::Location(at));
+        Ok(())
+    }
+
+    async fn set_appearance(&self, dark: bool) -> Result<()> {
+        self.call("appearance").await?;
+        self.lock().log.push(Action::Appearance(dark));
+        Ok(())
+    }
+
+    async fn install_app(&self, file: &std::path::Path) -> Result<()> {
+        self.call("install").await?;
+        self.lock().log.push(Action::Install(file.to_path_buf()));
+        Ok(())
+    }
+
+    async fn uninstall_app(&self, app: &str) -> Result<()> {
+        self.call("uninstall").await?;
+        self.lock().log.push(Action::Uninstall(app.to_string()));
+        Ok(())
+    }
+
+    /// Made-up but steady numbers: memory grows 1 MB with every tap (a leak to find), CPU and
+    /// network grow with every call.
+    async fn app_stats(&self, app: &str) -> Result<orbit_driver::AppStats> {
+        let n = self.calls.load(Ordering::SeqCst);
+        self.call("app_stats").await?;
+        let st = self.lock();
+        if st.foreground.as_deref() != Some(app) {
+            return Err(DriverError::Command {
+                device: self.id.clone(),
+                op: "performance".into(),
+                detail: format!("{app} is not running. Start it (a `launch` step) to measure it"),
+            });
+        }
+        let taps = st.log.iter().filter(|a| matches!(a, Action::Tap(_))).count() as u64;
+        Ok(orbit_driver::AppStats {
+            cpu_time: Duration::from_millis(n * 10),
+            memory: (50 + taps) * 1024 * 1024,
+            rx: Some(n * 1000),
+            tx: Some(n * 100),
+            frames: None,
+            missing: vec!["frames: a simulated phone draws no frames".into()],
+        })
+    }
+
     async fn screenshot(&self) -> Result<Vec<u8>> {
         self.call("screenshot").await?;
         let mut st = self.lock();
@@ -522,7 +604,9 @@ impl Driver for MockDevice {
         if options.clear_state {
             st.typed.clear();
         }
-        if options.stop_first || st.foreground.as_deref() != Some(app) {
+        let resumes = st.foreground.as_deref() == Some(app) || st.backgrounded.as_deref() == Some(app);
+        st.backgrounded = None;
+        if options.stop_first || !resumes {
             st.screen = start;
             st.typed.clear(); // a fresh start has empty fields
             st.history.clear();
@@ -557,6 +641,12 @@ impl Driver for MockDevice {
 
     fn detect_alert(&self, hierarchy: &Hierarchy) -> Option<SystemAlert> {
         orbit_driver::detect_android_alert(hierarchy)
+    }
+
+    async fn finish_window_animations(&self) -> Result<bool> {
+        let left = self.slide_left(&self.lock());
+        tokio::time::sleep(left).await;
+        Ok(true)
     }
 }
 

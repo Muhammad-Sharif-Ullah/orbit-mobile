@@ -168,8 +168,7 @@ impl Studio {
             .occlude()
             .flex()
             .child(fold("fold-left", "Side bar (⌘B)", Icon::PanelLeft, Split::Left, self.sizes.left_open))
-            .child(fold("fold-panel", "Output panel (⌘J)", Icon::PanelBottom, Split::Bottom, self.sizes.bottom_open))
-            .child(fold("fold-right", "Properties (⌥⌘B)", Icon::PanelRight, Split::Props, self.sizes.props_open));
+            .child(fold("fold-panel", "Output panel (⌘J)", Icon::PanelBottom, Split::Bottom, self.sizes.bottom_open));
         let bar = div().flex().items_center().gap_3().h(px(crate::window::BAR_H)).px_3().flex_none();
         let end = std::rc::Rc::clone(&self.bar_end);
         let measure =
@@ -297,7 +296,7 @@ impl Studio {
     }
 }
 
-fn logo(name: bool) -> impl IntoElement {
+pub(super) fn logo(name: bool) -> impl IntoElement {
     div()
         .flex()
         .items_center()

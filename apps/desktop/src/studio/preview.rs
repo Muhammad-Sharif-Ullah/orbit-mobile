@@ -39,16 +39,21 @@ impl Studio {
                 div().flex().flex_1().min_h_0().child(self.screen(window, cx)).child(self.device_buttons(window, cx)),
             )
             .when(self.type_open, |d| d.child(self.type_field(window, cx)))
+            .when(self.perf_open, |d| d.child(self.perf_strip(width, cx)))
     }
 
     fn preview_header(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         // Always shown, never squeezed: frames per second while live, else how old the
         // picture is.
         let fps = self.fps();
-        let (badge, color) = match self.snapshot_at.map(|t| t.elapsed().as_secs()) {
-            None => ("connecting".to_string(), FAINT),
-            Some(s) if s >= 3 => (format!("paused {s}s"), WARN),
-            Some(_) => (format!("{fps} fps"), if fps >= 15 { PASS } else { WARN }),
+        // A live stream sends a picture only when the screen changes: quiet means a still
+        // screen, not a pause. Without a stream, the age of the last read says it.
+        let (badge, color) = match (self.last_frame, self.snapshot_at.map(|t| t.elapsed().as_secs())) {
+            (Some(_), _) if fps > 0 => (format!("{fps} fps"), if fps >= 15 { PASS } else { WARN }),
+            (Some(_), _) => ("live".to_string(), PASS),
+            (None, None) => ("connecting".to_string(), FAINT),
+            (None, Some(s)) if s >= 3 => (format!("paused {s}s"), WARN),
+            (None, Some(_)) => (format!("{fps} fps"), if fps >= 15 { PASS } else { WARN }),
         };
         // Labels go when the panel is narrow, so the header still fits.
         let labels = width >= LABELS_FROM;
@@ -95,6 +100,22 @@ impl Studio {
                     )),
             )
             .child(div().flex_1().min_w_0().text_xs().text_color(c(MUTED)).truncate().child(title))
+            .when(self.mode == Mode::Inspect, |d| {
+                d.child(
+                    icon_button(
+                        "outline-all",
+                        "Outline every element: green has an ID, blue only text, grey nothing",
+                        Icon::Inspect,
+                        true,
+                        cx.listener(|s, _: &ClickEvent, _, cx| {
+                            s.outline_all = !s.outline_all;
+                            s.sizes.props_open |= s.outline_all;
+                            cx.notify();
+                        }),
+                    )
+                    .when(self.outline_all, |b| b.bg(alpha(ACCENT, 0.18))),
+                )
+            })
             .child(
                 div()
                     .flex_none()
@@ -154,89 +175,137 @@ impl Studio {
                 .size(px(34.))
         };
         let line = || div().h(px(1.)).w_full().bg(c(LINE));
-        div().flex_none().w(px(super::layout::TOOLS_W)).pt(px(12.)).child(
-            div()
-                .w(px(42.))
-                .p(px(3.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_1()
-                .rounded_lg()
-                .bg(c(CARD))
-                .border_1()
-                .border_color(c(LINE))
-                .child(key("key-back", Icon::Back, "Back", Key::Back))
-                .child(key("key-home", Icon::Home, "Home", Key::Home))
-                .child(key("key-enter", Icon::Enter, "Enter", Key::Enter))
-                .child(line())
-                .child(
-                    icon_button(
-                        "type-text",
-                        "Type text on the device",
-                        Icon::Keyboard,
-                        on,
-                        cx.listener(|s, _: &ClickEvent, window, cx| {
-                            s.type_open = !s.type_open;
-                            if s.type_open {
-                                s.text_focus.focus(window, cx);
-                            }
-                            cx.notify();
-                        }),
+        // Scrolls when the device is short (the Performance strip open, a small window).
+        div()
+            .id("device-tools")
+            .flex_none()
+            .min_h_0()
+            .overflow_y_scroll()
+            .w(px(super::layout::TOOLS_W))
+            .pt(px(12.))
+            .pb_2()
+            .child(
+                div()
+                    .w(px(42.))
+                    .p(px(3.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .rounded_lg()
+                    .bg(c(CARD))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .child(key("key-back", Icon::Back, "Back", Key::Back))
+                    .child(key("key-home", Icon::Home, "Home", Key::Home))
+                    .child(key("key-enter", Icon::Enter, "Enter", Key::Enter))
+                    .child(line())
+                    .child(
+                        icon_button(
+                            "type-text",
+                            "Type text on the device",
+                            Icon::Keyboard,
+                            on,
+                            cx.listener(|s, _: &ClickEvent, window, cx| {
+                                s.type_open = !s.type_open;
+                                if s.type_open {
+                                    s.text_focus.focus(window, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .size(px(34.))
+                        .when(self.type_open, |d| d.bg(alpha(ACCENT, 0.3))),
                     )
-                    .size(px(34.))
-                    .when(self.type_open, |d| d.bg(alpha(ACCENT, 0.3))),
-                )
-                .child(
-                    icon_button(
-                        "hide-kb",
-                        "Hide keyboard",
-                        Icon::HideKeyboard,
-                        on,
-                        cx.listener(|s, _: &ClickEvent, _, cx| s.hide_keyboard(cx)),
+                    .child(
+                        icon_button(
+                            "hide-kb",
+                            "Hide keyboard",
+                            Icon::HideKeyboard,
+                            on,
+                            cx.listener(|s, _: &ClickEvent, _, cx| s.hide_keyboard(cx)),
+                        )
+                        .size(px(34.)),
                     )
-                    .size(px(34.)),
-                )
-                .child(line())
-                .child(
-                    icon_button(
-                        "tool-refresh",
-                        "Read the screen again",
-                        Icon::Refresh,
-                        on,
-                        cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.snapshot_at = None;
-                            s.refresh(cx);
-                        }),
+                    .child(line())
+                    .child(
+                        icon_button(
+                            "tool-refresh",
+                            "Read the screen again",
+                            Icon::Refresh,
+                            on,
+                            cx.listener(|s, _: &ClickEvent, _, cx| {
+                                s.snapshot_at = None;
+                                s.refresh(cx);
+                            }),
+                        )
+                        .size(px(34.)),
                     )
-                    .size(px(34.)),
-                )
-                .child(line())
-                .child(
-                    icon_button(
-                        "tool-rotate",
-                        "Turn the screen",
-                        Icon::Rotate,
-                        on,
-                        cx.listener(|s, _: &ClickEvent, _, cx| s.rotate(cx)),
+                    .child(line())
+                    .child(
+                        icon_button(
+                            "tool-rotate",
+                            "Turn the screen",
+                            Icon::Rotate,
+                            on,
+                            cx.listener(|s, _: &ClickEvent, _, cx| s.rotate(cx)),
+                        )
+                        .size(px(34.)),
                     )
-                    .size(px(34.)),
-                )
-                .child(
-                    icon_button(
-                        "tool-screenshot",
-                        "Take a screenshot",
-                        Icon::Camera,
-                        on && !self.shooting,
-                        cx.listener(|s, ev: &ClickEvent, _, cx| {
-                            let at = ev.position() + gpui::point(px(-250.), px(18.));
-                            s.show_shot_menu(at, cx);
-                        }),
+                    .child(
+                        icon_button(
+                            "tool-screenshot",
+                            "Take a screenshot",
+                            Icon::Camera,
+                            on && !self.shooting,
+                            cx.listener(|s, ev: &ClickEvent, _, cx| {
+                                let at = ev.position() + gpui::point(px(-250.), px(18.));
+                                s.show_shot_menu(at, cx);
+                            }),
+                        )
+                        .size(px(34.)),
                     )
-                    .size(px(34.)),
-                )
-                .child(self.film_button(cx)),
-        )
+                    .child(self.film_button(cx))
+                    .child(line())
+                    // The inspector opens beside the phone, from here.
+                    .child(
+                        icon_button(
+                            "tool-inspector",
+                            "Inspector: the screen's elements (⌥⌘B)",
+                            Icon::Inspect,
+                            true,
+                            cx.listener(|s, _: &ClickEvent, _, cx| {
+                                s.toggle_panel(orbit_studio::panels::Split::Props, cx)
+                            }),
+                        )
+                        .size(px(34.))
+                        .when(self.sizes.props_open, |d| d.bg(alpha(ACCENT, 0.3))),
+                    )
+                    .child(
+                        icon_button(
+                            "tool-perf",
+                            "Performance: CPU, memory, data and frames of the app",
+                            Icon::Pulse,
+                            on,
+                            cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_perf(cx)),
+                        )
+                        .size(px(34.))
+                        .when(self.perf_open, |d| d.bg(alpha(ACCENT, 0.3))),
+                    )
+                    .child(
+                        icon_button(
+                            "tool-controls",
+                            "Device actions: link, location, dark mode, background, apps",
+                            Icon::Settings,
+                            on,
+                            cx.listener(|s, ev: &ClickEvent, _, cx| {
+                                let at = ev.position() + gpui::point(px(-260.), px(18.));
+                                s.show_controls_menu(at, cx);
+                            }),
+                        )
+                        .size(px(34.)),
+                    ),
+            )
     }
 
     /// Starts a video of the device; while it records, stops it and shows how long it is.
@@ -288,7 +357,11 @@ impl Studio {
                     .truncate()
                     .text_color(c(if self.text.is_empty() && !focused { FAINT } else { TEXT }))
                     .child(if self.text.is_empty() && !focused {
-                        SharedString::from("Type on the device, then Enter")
+                        SharedString::from(match self.ask {
+                            Some(super::Ask::Link) => "Link to open (https://… or myapp://…), then Enter",
+                            Some(super::Ask::Location) => "Latitude, longitude (23.8103, 90.4125), then Enter",
+                            None => "Type on the device, then Enter",
+                        })
                     } else {
                         SharedString::from(format!("{}{}", self.text, if focused { "▏" } else { "" }))
                     }),
@@ -336,6 +409,20 @@ impl Studio {
                 cx.listener(|s, ev: &gpui::MouseUpEvent, _, _| s.lift_finger(ev.position)),
             )
             .on_mouse_move(cx.listener(Self::on_move))
+            // Right-click an element: steps for it, like a context menu.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, ev: &gpui::MouseDownEvent, _, cx| {
+                    let hit = match (s.device_point(ev.position), s.hierarchy()) {
+                        (Some(p), Some(h)) => orbit_studio::element_at(h, p),
+                        _ => None,
+                    };
+                    if let Some(i) = hit {
+                        s.hover = Some(i);
+                        s.open_menu(super::menu::Menu::Element(i), ev.position, cx);
+                    }
+                }),
+            )
             .on_scroll(cx.listener(Self::on_wheel));
         if self.showing_setup() {
             return view.child(
@@ -461,9 +548,46 @@ impl Studio {
                 );
             }
         }
+        if self.outline_all {
+            for (b, f) in &self.outlines {
+                let role = super::screen_tree::findable_color(*f);
+                view = view.child(place(*b).border_1().border_color(alpha(role, 0.75)));
+            }
+        }
         if let Some(hier) = self.hierarchy() {
-            if let Some(b) = self.hover.and_then(|i| hier.nodes.get(i)).map(|e| e.bounds) {
+            let shown = self.tree_hover.or(self.hover);
+            if let Some((i, e)) = shown.and_then(|i| hier.nodes.get(i).map(|e| (i, e))) {
+                let b = e.bounds;
                 view = view.child(place(b).border_2().border_color(c(ACCENT)).bg(alpha(ACCENT, 0.12)));
+                // Its name on a tag above it (below, at the top edge): what it is and how a
+                // flow finds it.
+                let how = orbit_flow::suggest::selector_for(hier, i).unwrap_or_else(|| {
+                    [&e.text, &e.desc].into_iter().find(|t| !t.is_empty()).cloned().unwrap_or_default()
+                });
+                let how: String = how.chars().take(60).collect();
+                let tag_h = 20.;
+                let above = oy + b.top as f32 * scale - tag_h - 2.;
+                let top = if above < oy { oy + b.bottom as f32 * scale + 2. } else { above };
+                view = view.child(
+                    div()
+                        .absolute()
+                        .left(px(ox + b.left as f32 * scale))
+                        .top(px(top))
+                        .h(px(tag_h))
+                        .px_2()
+                        .rounded_sm()
+                        .bg(c(ACCENT))
+                        .text_color(gpui::white())
+                        .text_xs()
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .child(if how.is_empty() {
+                            e.short_class().to_string()
+                        } else {
+                            format!("{} · {how}", e.short_class())
+                        }),
+                );
             }
             if let Some(b) = self.picked.and_then(|i| hier.nodes.get(i)).map(|e| e.bounds) {
                 view = view.child(place(b).border_2().border_color(c(WARN)));

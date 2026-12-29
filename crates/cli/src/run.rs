@@ -71,6 +71,10 @@ pub struct RunArgs {
     /// `--video=failed` keeps only the videos of flows that did not pass.
     #[arg(long, value_name = "WHICH", num_args = 0..=1, require_equals = true, default_missing_value = "all", value_parser = ["all", "failed"])]
     pub video: Option<String>,
+    /// Measure the app under test while it runs: CPU, memory, data and janky frames, with
+    /// possible leaks and the slowest steps (Android, and iOS simulators).
+    #[arg(long)]
+    pub perf: bool,
     /// Reports to write into the artifacts directory: json, junit, html, all or none.
     #[arg(long, default_value = "all")]
     pub report: String,
@@ -274,7 +278,14 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
         fail_fast: args.fail_fast,
         health_checks: !args.no_health_check,
         health_timeout: Duration::from_secs(20),
-        run: RunConfig { env, step_timeout, artifacts_dir: args.artifacts_dir.clone(), video, ..RunConfig::default() },
+        run: RunConfig {
+            env,
+            step_timeout,
+            artifacts_dir: args.artifacts_dir.clone(),
+            video,
+            perf: args.perf,
+            ..RunConfig::default()
+        },
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let multi = slots.len() > 1;
@@ -294,6 +305,10 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
         eprintln!();
         for o in &summary.outcomes {
             let r = &o.result;
+            if let Some(p) = &r.perf {
+                let name = r.row.as_ref().map_or_else(|| r.flow.clone(), |row| format!("{} [{row}]", r.flow));
+                eprint!("{name} on {}: {}", r.device, p.text());
+            }
             if r.status.is_ok() && r.status != FlowStatus::Flaky {
                 continue;
             }

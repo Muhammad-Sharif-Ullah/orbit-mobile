@@ -121,6 +121,23 @@ pub enum RunEvent {
         kind: String,
         path: String,
     },
+    /// How the app under test is doing, about once a second when performance is measured.
+    PerfSample {
+        job: u64,
+        device: DeviceId,
+        /// From the start of the flow.
+        at_ms: u64,
+        /// CPU since the last sample, percent of one core.
+        cpu: f32,
+        /// Bytes of memory the app uses.
+        memory: u64,
+        /// Bytes received and sent since the last sample, when the device counts them.
+        rx: Option<u64>,
+        tx: Option<u64>,
+        /// Frames since the last sample, and how many of them were late.
+        frames: Option<u32>,
+        janky: Option<u32>,
+    },
     JobFinished {
         job: u64,
         device: DeviceId,

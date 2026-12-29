@@ -386,8 +386,45 @@ pub struct Runner {
     udid: String,
     simulator: bool,
     work: PathBuf,
-    // Held for `kill_on_drop`.
-    _child: Child,
+    // Held for `kill_on_drop`. None: another Orbit's helper, used and left running.
+    _child: Option<Child>,
+}
+
+/// Where a running helper says how to reach it, so that a second Orbit (the app and the command
+/// at once) uses it: a device takes one helper, and starting another ends the first.
+fn share_file(udid: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Caches/orbit/helpers").join(format!("{udid}.txt")))
+}
+
+/// Which helper source a running helper was built from: one built from other code is not shared.
+fn source_tag() -> String {
+    // FNV-1a: stable across runs and builds, unlike the standard hasher.
+    let h = SWIFT.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{h:016x}")
+}
+
+/// The note an Orbit leaves for others: `address port source`.
+fn note(address: &str, port: u16) -> String {
+    format!("{address} {port} {}\n", source_tag())
+}
+
+/// Address and port from a note. A helper built from other code is shared too: the simulator
+/// has room for one, and starting a second would end the first (and the other Orbit's view).
+/// The third word says whether it is the same code, for the log.
+fn read_note(text: &str) -> Option<(String, u16, bool)> {
+    let mut words = text.split_whitespace();
+    let (address, port) = (words.next()?.to_string(), words.next()?.parse().ok()?);
+    Some((address, port, words.next() == Some(source_tag().as_str())))
+}
+
+/// `address port` of the helper another Orbit started on this device, if it answers.
+async fn shared_helper(udid: &str) -> Option<(String, u16)> {
+    let (address, port, same) = read_note(&std::fs::read_to_string(share_file(udid)?).ok()?)?;
+    // A different build still works for nearly everything; restarting every Orbit updates it.
+    let _ = same;
+    let alive = matches!(crate::http::get(&address, port, "/ping", Duration::from_secs(2)).await, Ok((200, _)));
+    alive.then_some((address, port))
 }
 
 impl Runner {
@@ -401,12 +438,21 @@ impl Runner {
 
     /// Whether xcodebuild is gone (the device was unplugged, the helper was idle too long).
     pub fn ended(&mut self) -> bool {
-        matches!(self._child.try_wait(), Ok(Some(_)))
+        // Another Orbit's helper: its requests say when it is gone.
+        self._child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
     }
 
     pub async fn start(host: &IosHost, on: &RunOn) -> Result<Self, String> {
         let udid = on.udid.as_str();
         let simulator = on.kind == BuildFor::Simulator;
+        let _starting = match share_file(udid) {
+            Some(f) => crate::start_lock::acquire(&f.with_extension("lock"), START_TIMEOUT).await?,
+            None => None,
+        };
+        if let Some((address, port)) = shared_helper(udid).await {
+            let work = std::env::temp_dir().join(format!("orbit-ios-shared-{}-{udid}", std::process::id()));
+            return Ok(Self { port, address, udid: udid.to_string(), simulator, work, _child: None });
+        }
         let xctestrun = host.xctestrun(&on.kind).await?;
         // A runner left over from a run that was killed would hold the simulator's test slot.
         // On a device, starting a new test session replaces the old one.
@@ -435,6 +481,8 @@ impl Runner {
             .env("TEST_RUNNER_ORBIT_HOST", &on.address)
             // The helper ends itself after this long without requests (Orbit killed outright).
             .env("TEST_RUNNER_ORBIT_IDLE_SECS", IDLE_SECS.to_string())
+            // `ORBIT_IOS_WAIT_IDLE=1` keeps XCTest's wait for an idle app (see the helper).
+            .env("TEST_RUNNER_ORBIT_IOS_WAIT_IDLE", std::env::var("ORBIT_IOS_WAIT_IDLE").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
             .stderr(Stdio::from(log))
@@ -442,13 +490,17 @@ impl Runner {
             .spawn()
             .map_err(|e| format!("cannot run xcodebuild ({e}); install Xcode"))?;
         let mut runner =
-            Self { port, address: on.address.clone(), udid: udid.to_string(), simulator, work, _child: child };
+            Self { port, address: on.address.clone(), udid: udid.to_string(), simulator, work, _child: Some(child) };
         let started = Instant::now();
         loop {
             if let Ok((200, _)) = crate::http::get(&on.address, port, "/ping", Duration::from_secs(2)).await {
+                if let Some(f) = share_file(udid) {
+                    let _ = f.parent().map(std::fs::create_dir_all);
+                    let _ = std::fs::write(f, note(&on.address, port));
+                }
                 return Ok(runner);
             }
-            if let Ok(Some(status)) = runner._child.try_wait() {
+            if let Some(Ok(Some(status))) = runner._child.as_mut().map(Child::try_wait) {
                 return Err(format!("the iOS helper exited ({status}) before it was ready: {}", runner.log_tail()));
             }
             // A launch the device refused (untrusted developer, Developer Mode off) is final,
@@ -480,9 +532,15 @@ impl Runner {
 
     /// Ask the helper to finish its test, give xcodebuild a moment, then kill what is left.
     pub async fn stop(self) {
+        // Another Orbit's helper stays for it.
+        if self._child.is_none() {
+            return;
+        }
         let _ = crate::http::get(&self.address, self.port, "/quit", Duration::from_secs(3)).await;
         let mut me = self;
-        let _ = tokio::time::timeout(Duration::from_secs(10), me._child.wait()).await;
+        if let Some(c) = me._child.as_mut() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), c.wait()).await;
+        }
         if me.simulator {
             let _ = crate::simctl::run(&["terminate", &me.udid, RUNNER_BUNDLE], Duration::from_secs(10)).await;
         }
@@ -492,6 +550,13 @@ impl Runner {
 impl Drop for Runner {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.work);
+        // Only the Orbit that started the helper takes its note away.
+        if self._child.is_some()
+            && let Some(f) = share_file(&self.udid)
+            && std::fs::read_to_string(&f).is_ok_and(|t| read_note(&t).is_some_and(|(_, p, _)| p == self.port))
+        {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
 
@@ -613,5 +678,12 @@ mod orphan_tests {
              70300 1 /usr/bin/xcodebuild test-without-building -xctestrun /Users/u/Library/Caches/orbit/ios-runner/y.xctestrun -destination id=OTHER\n"
         );
         assert_eq!(orphans(&ps, udid), vec![69009]);
+    }
+
+    #[test]
+    fn a_helper_from_other_code_is_shared_but_noted() {
+        assert_eq!(super::read_note(&super::note("127.0.0.1", 8123)), Some(("127.0.0.1".into(), 8123, true)));
+        assert_eq!(super::read_note("127.0.0.1 8123\n"), Some(("127.0.0.1".into(), 8123, false)));
+        assert_eq!(super::read_note("127.0.0.1 8123 0000000000000000\n"), Some(("127.0.0.1".into(), 8123, false)));
     }
 }

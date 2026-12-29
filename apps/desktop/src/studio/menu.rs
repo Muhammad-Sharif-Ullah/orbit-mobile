@@ -20,10 +20,14 @@ pub enum Menu {
     Project,
     /// The camera button next to the device.
     Shot,
+    /// The device actions button: links, location, appearance, apps.
+    Controls,
     /// A file or folder in the explorer (`true` for a folder).
     Entry(PathBuf, bool),
     /// Empty space in the explorer: the project folder itself.
     Explorer,
+    /// An element on the device screen: steps for it.
+    Element(usize),
 }
 
 /// What a menu item does.
@@ -38,6 +42,7 @@ pub enum Action {
     RunFile(PathBuf),
     NewFlow(PathBuf),
     NewFolder(PathBuf),
+    NewEnv(PathBuf),
     Rename(PathBuf),
     Duplicate(PathBuf),
     Trash(PathBuf),
@@ -53,6 +58,25 @@ pub enum Action {
     Screenshot(orbit_studio::shot::Extent),
     /// Film each run from now on, or not.
     FilmRuns(bool),
+    Control(Control),
+    /// Add a step to the flow and run it now.
+    StepRun(String),
+    /// Add a step to the flow without running it.
+    StepAdd(String),
+    /// Put text on the clipboard.
+    Copy(String),
+}
+
+/// A device action from the Controls menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    AskLink,
+    AskLocation,
+    RealLocation,
+    Appearance(bool),
+    Background,
+    Install,
+    Uninstall,
 }
 
 enum Row {
@@ -84,10 +108,21 @@ impl Studio {
         self.open_menu(Menu::Shot, at, cx);
     }
 
+    pub fn show_controls_menu(&mut self, at: GPoint<Pixels>, cx: &mut Context<Self>) {
+        self.open_menu(Menu::Controls, at, cx);
+    }
+
     /// The menu next to Run Test, for a picture.
     #[cfg(feature = "pictures")]
     pub fn show_run_menu(&mut self, cx: &mut Context<Self>) {
         self.open_menu(Menu::Run, gpui::point(px(900.), px(50.)), cx);
+    }
+
+    /// An element with its tag and right-click menu, for a picture.
+    #[cfg(feature = "pictures")]
+    pub fn show_element_menu(&mut self, node: usize, cx: &mut Context<Self>) {
+        self.hover = Some(node);
+        self.open_menu(Menu::Element(node), gpui::point(px(760.), px(420.)), cx);
     }
 
     pub fn close_menu(&mut self, cx: &mut Context<Self>) {
@@ -173,6 +208,38 @@ impl Studio {
                     row("Full page", "scrolls down to the end", Extent::Page),
                 ]
             }
+            Menu::Controls => {
+                let on = self.device().is_some();
+                let app = self.front_app();
+                let row = |label: String, hint: &str, enabled: bool, c: Control| Row::Item {
+                    label,
+                    hint: hint.into(),
+                    icon: None,
+                    check: false,
+                    danger: false,
+                    enabled,
+                    action: Action::Control(c),
+                };
+                let what = if self.mode == super::Mode::Record { "DEVICE · added as steps" } else { "DEVICE" };
+                vec![
+                    Row::Title(what.into()),
+                    row("Open link…".into(), "web or deep link", on, Control::AskLink),
+                    row("Set location…".into(), "latitude, longitude", on, Control::AskLocation),
+                    row("Real location".into(), "stop pretending", on, Control::RealLocation),
+                    Row::Separator,
+                    row("Dark mode".into(), "", on, Control::Appearance(true)),
+                    row("Light mode".into(), "", on, Control::Appearance(false)),
+                    row("Background 5 s".into(), "leave the app, come back", on && app.is_some(), Control::Background),
+                    Row::Separator,
+                    row("Install app…".into(), ".apk, .app or .ipa", on, Control::Install),
+                    row(
+                        format!("Uninstall {}", app.as_deref().unwrap_or("app")),
+                        "the app in front",
+                        on && app.is_some(),
+                        Control::Uninstall,
+                    ),
+                ]
+            }
             Menu::Project => {
                 let mut rows = vec![Row::Title("RECENT PROJECTS".into())];
                 for p in self.recent.iter().take(8) {
@@ -194,6 +261,7 @@ impl Studio {
             Menu::Entry(path, true) => vec![
                 item("New Flow", Action::NewFlow(path.clone())),
                 item("New Folder", Action::NewFolder(path.clone())),
+                item("New Env File", Action::NewEnv(path.clone())),
                 Row::Separator,
                 item("Rename", Action::Rename(path.clone())),
                 item("Copy Path", Action::CopyPath(path.clone())),
@@ -238,9 +306,49 @@ impl Studio {
                     action: Action::Trash(path.clone()),
                 },
             ],
+            Menu::Element(i) => {
+                let Some(h) = self.hierarchy() else { return vec![Row::Title("The screen is being read".into())] };
+                let Some(e) = h.nodes.get(*i) else { return Vec::new() };
+                let Some(sel) = orbit_flow::suggest::selector_for(h, *i) else {
+                    return vec![Row::Title(format!("{}: nothing stable to find it by", e.short_class()))];
+                };
+                let can = idle && self.device().is_some();
+                let run = |step: String| Row::Item {
+                    label: step.clone(),
+                    hint: "insert & run".into(),
+                    icon: None,
+                    check: false,
+                    danger: false,
+                    enabled: can,
+                    action: Action::StepRun(step),
+                };
+                let mut rows = vec![Row::Title(format!("{} · {sel}", e.short_class()))];
+                if e.clickable || !e.text.is_empty() || !e.id.is_empty() {
+                    rows.push(run(format!("tap: {sel}")));
+                }
+                rows.push(run(format!("assert: {{ visible: {sel} }}")));
+                rows.push(run(format!("scroll_until: {{ visible: {sel} }}")));
+                rows.push(run(format!("long_press: {sel}")));
+                rows.extend([
+                    Row::Separator,
+                    Row::Item {
+                        label: format!("Insert tap: {sel}"),
+                        hint: "without running".into(),
+                        icon: None,
+                        check: false,
+                        danger: false,
+                        enabled: idle,
+                        action: Action::StepAdd(format!("tap: {sel}")),
+                    },
+                    item("Copy selector", Action::Copy(sel.clone())),
+                    item("Copy as tap step", Action::Copy(format!("- tap: {sel}"))),
+                ]);
+                rows
+            }
             Menu::Explorer => vec![
                 item("New Flow", Action::NewFlow(self.root.clone())),
                 item("New Folder", Action::NewFolder(self.root.clone())),
+                item("New Env File", Action::NewEnv(self.root.clone())),
                 Row::Separator,
                 item("Collapse All", Action::CollapseAll),
                 item("Show in Finder", Action::Reveal(self.root.clone())),
@@ -269,7 +377,8 @@ impl Studio {
             .flex()
             .flex_col()
             .rounded_lg()
-            .bg(c(MENU))
+            // A little see-through, like the panels; enough cover to stay readable.
+            .bg(crate::theme::alpha(MENU, 0.9))
             .border_1()
             .border_color(c(LINE))
             .shadow_lg()
@@ -331,6 +440,7 @@ impl Studio {
             Action::SelectDevice(i) => self.select_device(i, cx),
             Action::FilmRuns(on) => self.film_runs = on,
             Action::Screenshot(extent) => self.take_screenshot(extent, cx),
+            Action::Control(c) => self.device_control(c, window, cx),
             Action::RescanDevices => self.rescan(cx),
             Action::ShowDevices => self.go(Page::Devices, cx),
             Action::OpenProject(dir) => self.open_project(dir, cx),
@@ -359,6 +469,16 @@ impl Studio {
                     Err(e) => self.status = e,
                 }
             }
+            Action::NewEnv(dir) => match files::create_env(&dir) {
+                Ok(p) => {
+                    self.collapsed.remove(&dir);
+                    self.page = Page::Explorer;
+                    self.open_path(p.clone(), cx);
+                    self.start_rename(p, window, cx);
+                    self.scan_files(cx);
+                }
+                Err(e) => self.status = e,
+            },
             Action::NewFolder(dir) => match files::create_folder(&dir) {
                 Ok(p) => {
                     self.collapsed.remove(&dir);
@@ -381,6 +501,12 @@ impl Studio {
                 self.status = format!("copied {}", p.display());
             }
             Action::Reveal(p) => cx.reveal_path(&p),
+            Action::StepRun(step) => self.add_and_run(&step, cx),
+            Action::StepAdd(step) => self.add_step_only(&step, cx),
+            Action::Copy(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                self.status = format!("copied {text}");
+            }
             Action::RunAll => self.run_flow(true, cx),
             Action::RunFrom(i) => self.run_from(i, cx),
             Action::Open => self.open(cx),
