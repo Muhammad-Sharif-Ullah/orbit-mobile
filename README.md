@@ -75,6 +75,20 @@ Get the file for your system from the **[latest release](https://github.com/Muha
 
 <p align="center"><img src="docs/assets/install-windows.png" width="440" alt="The Windows installer"></p>
 
+Only the `orbit` command, in one line:
+
+```sh
+# macOS and Linux
+curl -fsSL https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases/latest/download/install.ps1 | iex
+```
+
+Later, `orbit update` gets the newest version.
+
 Your system asks for permission because Orbit is not signed with a paid developer certificate yet.
 `SHA256SUMS` on the release page lets you check your download. The `.zip` files hold the desktop app, the `orbit`
 command and the demo shop without an installer.
@@ -162,7 +176,7 @@ for a device problem. A ready GitHub Actions file, which downloads Orbit by itse
 ¹ Checked by automatic tests that open the real app with a simulated phone; not yet used by hand with a real one.<br>
 ² Early: Orbit guides you through the setup (cable, and an Apple ID in Xcode), but a whole test on a real iPhone is not confirmed yet.
 
-Orbit is young (version 0.1) and the test format may still grow. Bug reports are welcome.
+Orbit is young (version 0.2) and the test format may still grow. Bug reports are welcome.
 
 ## Documentation
 
