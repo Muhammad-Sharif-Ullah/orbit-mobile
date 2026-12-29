@@ -93,20 +93,24 @@ impl Target {
     }
 }
 
-/// Booted simulators, then every real device this Mac knows, ready or not. Either list may be
-/// empty when its tool is missing (no Xcode, or Xcode older than 15 for devices).
-pub async fn list_all_targets() -> Vec<Target> {
-    let mut out: Vec<Target> =
-        list_simulators().await.unwrap_or_default().into_iter().filter(|s| s.booted).map(Target::from).collect();
+/// Booted simulators, then every real device this Mac knows, ready or not, and what to tell the
+/// person when the simulators could not be listed in time. Either list may be empty when its tool
+/// is missing (no Xcode, or Xcode older than 15 for devices).
+pub async fn list_all_targets() -> (Vec<Target>, Option<String>) {
+    let (sims, slow) = match list_simulators().await {
+        Ok(sims) => (sims, None),
+        Err(e) => (Vec::new(), simctl::too_slow(&e)),
+    };
+    let mut out: Vec<Target> = sims.into_iter().filter(|s| s.booted).map(Target::from).collect();
     out.extend(list_devices().await.unwrap_or_default().into_iter().map(Target::from));
-    out
+    (out, slow)
 }
 
 /// The targets of [`list_all_targets`] that can be driven now.
-pub async fn list_targets() -> Vec<Target> {
-    let mut out = list_all_targets().await;
+pub async fn list_targets() -> (Vec<Target>, Option<String>) {
+    let (mut out, slow) = list_all_targets().await;
     out.retain(Target::usable);
-    out
+    (out, slow)
 }
 
 /// Whether macOS reports normal memory pressure (`1`; `2` is a warning, `4` critical).

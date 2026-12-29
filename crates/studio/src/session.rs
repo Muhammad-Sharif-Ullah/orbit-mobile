@@ -290,7 +290,9 @@ pub async fn list(sources: &DeviceSources) -> (Vec<DeviceSlot>, Option<String>) 
         // Listed below, then filtered with the rest.
         // No Xcode is not a problem worth showing: most people test only Android.
         let host = &sources.ios_host;
-        for target in orbit_ios::list_all_targets().await {
+        let (targets, slow) = orbit_ios::list_all_targets().await;
+        problem = problem.or(slow);
+        for target in targets {
             let info = target.info();
             out.push(DeviceSlot { driver: Arc::new(orbit_ios::IosDriver::new(Arc::clone(host), target)), info });
         }

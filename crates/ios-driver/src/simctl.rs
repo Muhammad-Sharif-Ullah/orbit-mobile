@@ -87,9 +87,21 @@ impl Simulator {
     }
 }
 
+/// Long enough for a busy Mac: right after a simulator starts, listing took over 20 s on GitHub's.
+const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What to tell the person when the simulators could not be listed in time.
+pub fn too_slow(e: &SimError) -> Option<String> {
+    let SimError::Timeout(after) = e else { return None };
+    Some(format!(
+        "this Mac did not list its iOS simulators within {} s, so they are missing here: it may be busy; close other programs or wait a little, then try again",
+        after.as_secs()
+    ))
+}
+
 /// Every available iOS simulator (booted or not), from `simctl list devices --json`.
 pub async fn list_simulators() -> Result<Vec<Simulator>, SimError> {
-    let json = run(&["list", "devices", "--json"], Duration::from_secs(20)).await?;
+    let json = run(&["list", "devices", "--json"], LIST_TIMEOUT).await?;
     parse_list(&json).map_err(SimError::Failed)
 }
 
@@ -123,6 +135,15 @@ pub fn parse_list(json: &str) -> Result<Vec<Simulator>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slow Mac must not look like a Mac without devices; no Xcode is nothing to warn about.
+    #[test]
+    fn only_a_list_that_took_too_long_is_told() {
+        let told = too_slow(&SimError::Timeout(LIST_TIMEOUT)).unwrap_or_default();
+        assert!(told.contains("60 s") && told.contains("try again"), "{told}");
+        assert_eq!(too_slow(&SimError::Missing("no xcrun".into())), None);
+        assert_eq!(too_slow(&SimError::Failed("no simctl".into())), None);
+    }
 
     #[test]
     fn parses_simctl_list() {

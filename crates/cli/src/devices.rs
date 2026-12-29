@@ -22,7 +22,11 @@ pub async fn booted_simulators() -> Vec<Target> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    orbit_ios::list_targets().await
+    let (targets, slow) = orbit_ios::list_targets().await;
+    if let Some(slow) = slow {
+        eprintln!("warning: {slow}");
+    }
+    targets
 }
 
 /// An iOS simulator or device named by UDID or by its name.
