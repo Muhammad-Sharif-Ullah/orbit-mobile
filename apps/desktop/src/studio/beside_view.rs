@@ -203,9 +203,12 @@ impl Studio {
                 }
             }),
         );
+        // Two rows instead of three beside the Inspector in a small window: the screens get the rest.
+        let little = self.side_inspects()
+            && self.page_room(window) - 2. * super::layout::PAD - self.sizes.props - super::layout::SPLIT_W < 420.;
         let back = button(
             "one-device",
-            "Back to one device",
+            if little { "One device" } else { "Back to one device" },
             Kind::Secondary,
             true,
             cx.listener(|s, _: &ClickEvent, _, cx| s.show_side_by_side(false, cx)),
@@ -221,7 +224,7 @@ impl Studio {
             .child(
                 div()
                     .flex_1()
-                    .flex_basis(px(260.))
+                    .flex_basis(px(if little { 170. } else { 260. }))
                     .min_w_0()
                     .child(div().text_xl().font_weight(FontWeight::BOLD).child(title))
                     .when(!about.is_empty(), |d| d.child(div().text_sm().text_color(c(MUTED)).child(about))),

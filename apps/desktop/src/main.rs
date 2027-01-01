@@ -620,6 +620,18 @@ async fn uses_a_device_beside_others(s: &WeakEntity<Studio>, cx: &mut AsyncApp, 
     if !whole_in_a_small_window(s, cx, "7-side-by-side-inspect-small").await {
         bad.push("a small window");
     }
+    // Opened again there, the Inspector takes a part of that little room.
+    if let Some(before) = resize(cx, size(px(760.), px(480.))) {
+        sleep(cx, 400).await;
+        let open = press(s, cx, "mode-inspect").await && s.update(cx, |s, _| s.inspector_open()).unwrap_or(false);
+        draw(cx);
+        if !open || !nothing_cut_off(s, cx, "the Inspector beside others in a small window") {
+            bad.push("the Inspector in a small window");
+        }
+        picture(s, cx, "7-side-by-side-inspector-small").await;
+        let _ = resize(cx, before);
+        sleep(cx, 400).await;
+    }
     let _ = press(s, cx, "mode-interact").await;
     if let Some(first) = first {
         let _ = s.update(cx, |s, cx| s.select_device(first, cx));
@@ -1482,19 +1494,21 @@ fn nothing_cut_off(s: &WeakEntity<Studio>, cx: &mut AsyncApp, place: &str) -> bo
     cut.is_empty()
 }
 
+/// Gives the main window another size; the one before.
+fn resize(cx: &mut AsyncApp, to: gpui::Size<gpui::Pixels>) -> Option<gpui::Size<gpui::Pixels>> {
+    cx.update(|cx| {
+        let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
+        w.update(cx, |_, window, _| {
+            let before = window.viewport_size();
+            window.resize(to);
+            before
+        })
+        .ok()
+    })
+}
+
 /// Nothing of what is shown now is cut off in a small window; the window gets its size back.
 async fn whole_in_a_small_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name: &str) -> bool {
-    let resize = |cx: &mut AsyncApp, to: gpui::Size<gpui::Pixels>| {
-        cx.update(|cx| {
-            let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
-            w.update(cx, |_, window, _| {
-                let before = window.viewport_size();
-                window.resize(to);
-                before
-            })
-            .ok()
-        })
-    };
     let Some(before) = resize(cx, size(px(760.), px(480.))) else { return false };
     sleep(cx, 400).await;
     draw(cx);
@@ -1513,25 +1527,18 @@ async fn whole_in_a_small_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name
 
 /// The title bar fits in the smallest window, with room for the buttons of Windows and Linux.
 async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
-    let resize = |cx: &mut AsyncApp, to: gpui::Size<gpui::Pixels>| {
-        cx.update(|cx| {
-            let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
-            w.update(cx, |_, window, _| {
-                let before = window.viewport_size();
-                window.resize(to);
-                before
-            })
-            .ok()
-        })
-    };
     let props = orbit_studio::panels::Split::Props;
     let mut whole = true;
     let inspector = |cx: &mut AsyncApp| s.update(cx, |s, _| (s.inspector_open(), s.code_gives_way())).ok();
+    // A small screen made the window small from the start.
+    let roomy = size(px(1360.), px(700.));
+    let Some(before) = resize(cx, roomy) else { return false };
+    sleep(cx, 400).await;
     let had = s.update(cx, |s, _| s.inspector_open()).unwrap_or(false);
     if !had {
         let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
     }
-    let Some(before) = resize(cx, size(px(760.), px(700.))) else { return false };
+    let _ = resize(cx, size(px(760.), px(700.)));
     sleep(cx, 400).await;
     picture(s, cx, "16-narrow").await;
     // The Inspector gives way; opened again, the code does.
@@ -1542,7 +1549,7 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
     let opened = inspector(cx);
     let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
     // Folded by hand it stays so; have the window fold it once more.
-    let _ = resize(cx, before);
+    let _ = resize(cx, roomy);
     sleep(cx, 400).await;
     let by_hand = inspector(cx);
     let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
@@ -1577,7 +1584,7 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
     });
     draw(cx);
     let end = s.update(cx, |s, _| s.bar_end()).unwrap_or_default();
-    let _ = resize(cx, before);
+    let _ = resize(cx, roomy);
     sleep(cx, 400).await;
     // Three buttons and their gaps take 50 px more than the traffic lights.
     let room = px(if cfg!(target_os = "macos") { 12. + 50. } else { 12. + 116. });
