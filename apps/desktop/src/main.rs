@@ -1772,7 +1772,12 @@ async fn uses_the_results_page(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &
         s.go(studio::Page::Results, cx);
         s.look_at_runs(cx);
     });
-    check(until(s, cx, |s| s.shelf().runs().count() == 2).await, "two runs in the list");
+    // The list may still hold the run that the last one replaced: wait for what is on the disk.
+    let on_disk: Vec<PathBuf> = orbit_runlog::list(&orbit_studio::runs::folder(&dir.join("saved-project")))
+        .into_iter()
+        .map(|r| r.dir)
+        .collect();
+    check(on_disk.len() == 2 && until(s, cx, |s| runs(s) == on_disk).await, "two runs in the list");
     // A run that was open before stays on the page until the new one was read.
     let newest = |s: &Studio| s.open_run().is_some_and(|o| s.shelf().runs().next().is_some_and(|r| r.dir == o.dir));
     check(until(s, cx, newest).await, "the newest run is shown");

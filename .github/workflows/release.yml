@@ -59,6 +59,11 @@ jobs:
             Windows) test -e "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" || choco install innosetup -y --no-progress ;;
           esac
       - run: packaging/package.sh ${{ matrix.system }} target/${{ matrix.target }}/release "$VERSION"
+      # Windows keeps a window within its screen, and this one starts at 1024 x 768.
+      - name: A screen with room for the self-test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force; Get-DisplayResolution
       - name: Test the download
         if: matrix.test
         run: |
