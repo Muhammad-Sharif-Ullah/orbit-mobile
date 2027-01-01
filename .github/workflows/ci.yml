@@ -88,6 +88,7 @@ jobs:
           # bench fails if the agent does not run; its numbers are kept with the report
           # (shared CI emulators are too noisy to gate on speed; the mock bench test gates scaling).
           script: |
+            ./.github/wait-for-emulator.sh
             ./target/release/orbit doctor
             ./target/release/orbit run examples/android --retries 1 --artifacts-dir orbit-artifacts
             ./target/release/orbit bench --app com.android.settings --reads 20 --compare --json > orbit-artifacts/bench.json
