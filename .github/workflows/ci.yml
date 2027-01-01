@@ -64,7 +64,8 @@ jobs:
       - name: Check the Android agent jar
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
-          cargo run -p xtask -- build-agent --check
+          # Another javac orders the strings differently: with 25 the same sources give another jar.
+          PATH="$JAVA_HOME_21_X64/bin:$PATH" JAVA_HOME="$JAVA_HOME_21_X64" cargo run -p xtask -- build-agent --check
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

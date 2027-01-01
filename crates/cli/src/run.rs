@@ -511,7 +511,8 @@ fn print_event(e: &RunEvent, json: bool, verbose: bool, multi: bool, ui: Ui) {
     }
 }
 
-#[cfg(test)]
+// Its one test needs a Unix shell.
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::Path;
     use std::process::Command;
@@ -528,7 +529,6 @@ mod tests {
     }
 
     /// The command the desktop app offers to copy, read by a real shell and by this program.
-    #[cfg(unix)]
     #[test]
     fn the_copied_command_says_the_same() {
         let all = Choice {

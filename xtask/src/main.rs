@@ -103,7 +103,8 @@ fn sizes() -> Result<(), String> {
     Ok(())
 }
 
-/// Pinned so that the committed jar can be rebuilt bit for bit.
+/// Pinned so that the committed jar can be rebuilt bit for bit. The JDK counts too: 17 and 21 give the
+/// same jar, 25 another one.
 const AGENT_PLATFORM: &str = "android-35";
 const AGENT_BUILD_TOOLS: &str = "35.0.0";
 const AGENT_MIN_API: &str = "26";
@@ -231,7 +232,7 @@ fn build_agent() -> Result<(), String> {
     );
     if std::env::args().any(|a| a == "--check") && changed {
         return Err(
-            "the committed agent jar does not match its sources: run `cargo run -p xtask -- build-agent` and commit"
+            "the committed agent jar does not match its sources: run `cargo run -p xtask -- build-agent` with JDK 17 or 21 and commit"
                 .into(),
         );
     }

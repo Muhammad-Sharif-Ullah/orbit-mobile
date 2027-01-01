@@ -244,6 +244,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_connection_between_two_readings_is_not_lost() {
         let head = "echo ,state,bytes_in,bytes_out,; echo App.7,,1,2,;";
@@ -256,10 +257,12 @@ mod tests {
         assert!(w.servers().is_empty(), "each is told once");
     }
 
+    #[cfg(unix)]
     fn sh(script: &str) -> NetWatch {
         NetWatch::start("sh", &["-c".into(), script.into()], 7).unwrap()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_newest_bytes_are_kept() {
         const LONG: Duration = Duration::from_secs(10);
@@ -283,6 +286,7 @@ mod tests {
         assert!(w.ended(), "so that a new one is started");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_program_ends_with_the_watch() {
         let file = std::env::temp_dir().join(format!("orbit-netwatch-{}", std::process::id()));

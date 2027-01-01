@@ -188,7 +188,7 @@ impl Drop for Starting {
             c
         } else {
             let mut c = std::process::Command::new("sh");
-            c.args(["-c", "kill -TERM -- -$1; sleep 5; kill -KILL -- -$1", "sh", &id.to_string()]);
+            c.args(["-c", "kill -s TERM -- -$1; sleep 5; kill -s KILL -- -$1", "sh", &id.to_string()]);
             c
         };
         #[cfg(unix)]

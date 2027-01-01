@@ -56,17 +56,19 @@ pub fn stream(udid: &str, app: &str, dir: &str) -> Vec<String> {
 impl IosLog {
     /// `program` writes the log, see [`stream`]; `opened` is now, since 1970.
     pub fn start(program: &[String], app: &str, dir: &str, opened: Duration) -> std::io::Result<Self> {
-        let mut child = tokio::process::Command::new("sh")
+        let mut shell = tokio::process::Command::new("sh");
+        shell
             .args(["-c", UNTIL_LET_GO, "sh"])
             .args(program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            // Ctrl-C is for Orbit, which then lets go; and nobody may kill the shell before it
-            // has asked the program to end.
-            .process_group(0)
-            .kill_on_drop(false)
-            .spawn()?;
+            // Nobody may kill the shell before it has asked the program to end.
+            .kill_on_drop(false);
+        // Ctrl-C is for Orbit, which then lets go.
+        #[cfg(unix)]
+        shell.process_group(0);
+        let mut child = shell.spawn()?;
         let (Some(hold), Some(out)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(std::io::Error::other("the log has no output"));
         };
@@ -349,10 +351,12 @@ mod tests {
         assert!(read(&exit("com.example", "voluntary"), APP, DIR, OPENED).is_empty());
     }
 
+    #[cfg(unix)]
     fn open(script: &str) -> IosLog {
         IosLog::start(&["sh".into(), "-c".into(), script.into()], APP, DIR, OPENED).unwrap()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_crash_is_told_with_its_reason() {
         let swift =
@@ -367,6 +371,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_program_ends_when_the_log_is_dropped() {
         let file = std::env::temp_dir().join(format!("orbit-ioslog-{}", std::process::id()));
@@ -392,6 +397,7 @@ mod tests {
         assert_eq!(said, "told\n");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_log_that_stops_ends() {
         let mut log = open("echo header; exit 1");
