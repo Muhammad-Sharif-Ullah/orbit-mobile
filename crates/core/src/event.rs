@@ -5,9 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::geometry::{Point, Size};
 
-use crate::device::DeviceId;
+use crate::device::{DeviceId, DeviceInfo};
 
 /// Outcome of one step.
+/// More API calls than this are not kept for one test.
+pub const MOST_CALLS: usize = 5000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StepStatus {
@@ -64,6 +67,18 @@ pub enum TouchKind {
     Swipe,
 }
 
+/// When the picture of a step was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Moment {
+    /// The element was found, the finger not down yet.
+    Touch,
+    /// The step had ended.
+    End,
+    /// The step had just failed.
+    Failure,
+}
+
 /// One event. Every job-level event names its job and device, so consumers never need to keep
 /// their own correlation tables.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +88,10 @@ pub enum RunEvent {
         jobs: usize,
         devices: usize,
     },
+    /// A device takes part in a recorded run. Comes before its first job.
+    Device {
+        info: DeviceInfo,
+    },
     JobStarted {
         job: u64,
         device: DeviceId,
@@ -80,6 +99,11 @@ pub enum RunEvent {
         /// The data row label, when the flow is data-driven.
         row: Option<String>,
         attempt: u32,
+        /// The app under test and its version, when the run is recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
     },
     StepStarted {
         job: u64,
@@ -96,6 +120,22 @@ pub enum RunEvent {
         status: StepStatus,
         duration_ms: u64,
         message: Option<String>,
+    },
+    /// What the screen showed during a step of a recorded run. The files are there at the latest
+    /// when the job finishes.
+    Screen {
+        job: u64,
+        device: DeviceId,
+        path: String,
+        moment: Moment,
+        picture: Option<String>,
+        /// The elements on the screen, as JSON.
+        elements: Option<String>,
+        screen: Option<Size>,
+        /// Why there is no picture.
+        missing: Option<String>,
+        /// How long the test waited for it; not part of the step's time.
+        took_ms: u64,
     },
     /// A finger is about to touch the screen here (device pixels), to show it on a picture of
     /// the screen. Not sent when the flow says `show_touches: false`.
@@ -128,15 +168,71 @@ pub enum RunEvent {
         /// From the start of the flow.
         at_ms: u64,
         /// CPU since the last sample, percent of one core.
-        cpu: f32,
+        cpu: Option<f32>,
         /// Bytes of memory the app uses.
-        memory: u64,
+        memory: Option<u64>,
         /// Bytes received and sent since the last sample, when the device counts them.
         rx: Option<u64>,
         tx: Option<u64>,
-        /// Frames since the last sample, and how many of them were late.
+        /// Frames since the last sample, and how many of them were slow.
         frames: Option<u32>,
         janky: Option<u32>,
+        /// The time before each of these frames in microseconds; 0: not known.
+        gaps: Option<Vec<u32>>,
+        /// The screen's refresh period in microseconds.
+        refresh_us: Option<u32>,
+        /// Whom the app was connected to since the last sample: IP and port.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        servers: Vec<String>,
+    },
+    /// An API call the app told about with an `ORBIT_NET` line in its log.
+    ApiCall {
+        job: u64,
+        device: DeviceId,
+        /// When the app wrote the line, so when the call was over. From the start of the flow.
+        at_ms: u64,
+        method: String,
+        /// Without the part after `?`.
+        url: String,
+        status: Option<u16>,
+        /// How long the call took.
+        ms: Option<u64>,
+        /// Bytes.
+        sent: Option<u64>,
+        received: Option<u64>,
+        error: Option<String>,
+    },
+    /// The app showed its first screen `took_ms` after it was started.
+    AppStarted {
+        job: u64,
+        device: DeviceId,
+        at_ms: u64,
+        took_ms: u64,
+    },
+    /// The app ended without being told to.
+    AppEnded {
+        job: u64,
+        device: DeviceId,
+        at_ms: u64,
+        /// It crashed or stopped responding.
+        crash: bool,
+        how: String,
+        /// Only a process beside the app's main one: the app itself goes on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        helper: bool,
+    },
+    /// Where the app's own log is, or why there is none or not all of it.
+    AppLog {
+        job: u64,
+        device: DeviceId,
+        file: Option<String>,
+        missing: Option<String>,
+    },
+    /// What could not be measured during a recorded job, each with its reason.
+    NotMeasured {
+        job: u64,
+        device: DeviceId,
+        missing: Vec<String>,
     },
     JobFinished {
         job: u64,

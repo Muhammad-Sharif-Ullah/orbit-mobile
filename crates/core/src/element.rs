@@ -8,7 +8,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{Bounds, Size};
+use crate::geometry::{Bounds, Point, Size};
+use crate::secrets::{MASK, Secrets};
 
 /// One on-screen element. Field names follow the cross-platform meaning, not Android's.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -39,6 +40,18 @@ pub struct Element {
 }
 
 impl Element {
+    /// A ring that turns, or the word for it.
+    fn is_loading_sign(&self) -> bool {
+        let says = |s: &str| {
+            let s = s.trim().trim_end_matches(['.', '…']).to_lowercase();
+            matches!(s.as_str(), "loading" | "please wait" | "loading, please wait")
+        };
+        self.class.ends_with("ProgressBar")
+            || self.class.ends_with("ActivityIndicator")
+            || says(&self.text)
+            || says(&self.desc)
+    }
+
     /// The part of `id` after `:id/`, which is what people write in flows.
     pub fn short_id(&self) -> &str {
         self.id.rsplit_once(":id/").map_or(self.id.as_str(), |(_, s)| s)
@@ -78,6 +91,18 @@ pub struct Hierarchy {
 }
 
 impl Hierarchy {
+    /// Hide what the elements say of these secrets, and whatever is in a password field.
+    pub fn hide_secrets(&mut self, secrets: &Secrets) {
+        for e in &mut self.nodes {
+            if e.password && !e.text.is_empty() {
+                e.text = MASK.into();
+            }
+            for text in [&mut e.id, &mut e.text, &mut e.desc, &mut e.hint] {
+                *text = secrets.hide(text);
+            }
+        }
+    }
+
     pub fn new(nodes: Vec<Element>, screen: Size) -> Self {
         Self { nodes, screen }
     }
@@ -86,6 +111,37 @@ impl Hierarchy {
     pub fn is_visible(&self, idx: usize) -> bool {
         let screen = Bounds::new(0, 0, self.screen.width, self.screen.height);
         self.nodes.get(idx).is_some_and(|e| !e.bounds.intersect(&screen).is_empty())
+    }
+
+    /// The loading sign that keeps a touch at `at` from reaching the element at `idx`.
+    ///
+    /// Some phones (iOS with Flutter) list a page while a loading screen is in front of it, and
+    /// only the sign on that screen tells so. It is in front when it was drawn later and is at
+    /// the touched place, or stands in the middle of the screen over other content. Rows that are
+    /// being loaded below a list, and a ring inside a button, are not in front of anything.
+    pub fn loading_over(&self, idx: usize, at: Point) -> Option<usize> {
+        let middle = Point::new(self.screen.width / 2, self.screen.height / 2);
+        let drawn_later = self.nodes.iter().enumerate().skip(idx + 1);
+        drawn_later
+            .filter(|(i, e)| e.is_loading_sign() && self.is_visible(*i) && !self.is_descendant(*i, idx))
+            .find(|(i, e)| {
+                let c = e.bounds.center();
+                let in_the_middle = (c.x - middle.x).abs() * 20 <= self.screen.width
+                    && (c.y - middle.y).abs() * 20 <= self.screen.height;
+                let beside = e.parent.is_none_or(|p| self.is_descendant(idx, p));
+                e.bounds.contains(at) || (in_the_middle && beside && self.is_over_content(*i))
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Whether the element at `idx` was drawn over something that a person reads or taps.
+    fn is_over_content(&self, idx: usize) -> bool {
+        let Some(b) = self.nodes.get(idx).map(|e| e.bounds) else { return false };
+        self.nodes.iter().take(idx).enumerate().any(|(i, e)| {
+            (e.clickable || !e.text.is_empty() || !e.desc.is_empty() || !e.hint.is_empty())
+                && !e.bounds.intersect(&b).is_empty()
+                && !self.is_descendant(idx, i)
+        })
     }
 
     /// Whether `idx` is a (strict) descendant of `ancestor`.
@@ -168,6 +224,57 @@ mod tests {
         assert!(!h.is_descendant(0, 2));
         assert!(h.is_visible(1));
         assert!(!h.is_visible(2), "below the screen");
+    }
+
+    /// A page as a phone lists it: a branch with a field and a button, and then what is drawn last.
+    fn page(last: Element) -> Hierarchy {
+        let whole = Bounds::new(0, 0, 402, 874);
+        Hierarchy::new(
+            vec![
+                el("", "", None, whole),
+                el("", "", Some(0), whole),
+                el("user", "Username", Some(1), Bounds::new(16, 361, 386, 436)),
+                el("go", "LOGIN", Some(1), Bounds::new(16, 635, 386, 687)),
+                last,
+            ],
+            Size::new(402, 874),
+        )
+    }
+
+    fn loading_in_front(h: &Hierarchy, of: usize) -> bool {
+        h.loading_over(of, h.nodes[of].bounds.center()).is_some()
+    }
+
+    #[test]
+    fn a_loading_screen_in_the_middle_is_in_front_of_the_whole_page() {
+        // The bounds that an iPhone gave for a real app.
+        let h = page(el("", "Loading", Some(0), Bounds::new(131, 386, 271, 488)));
+        assert!(loading_in_front(&h, 2), "the field under it");
+        assert!(loading_in_front(&h, 3), "the button below it: the screen behind it takes no taps");
+        let mut ring = el("", "", Some(0), Bounds::new(181, 417, 221, 457));
+        ring.class = "android.widget.ProgressBar".into();
+        assert!(loading_in_front(&page(ring), 3), "a ring without words");
+    }
+
+    #[test]
+    fn loading_beside_or_inside_an_element_is_not_in_front_of_it() {
+        // More rows are being loaded at the end of a list.
+        let footer = el("", "Loading...", Some(1), Bounds::new(0, 800, 402, 860));
+        assert!(!loading_in_front(&page(footer), 2));
+        // A button that shows a ring in itself.
+        let mut inside = el("", "", Some(3), Bounds::new(190, 650, 210, 670));
+        inside.class = "XCUIElementTypeActivityIndicator".into();
+        assert!(!loading_in_front(&page(inside), 3));
+        // Words that only begin that way.
+        let door = el("", "Loading dock", Some(0), Bounds::new(131, 386, 271, 488));
+        assert!(!loading_in_front(&page(door), 2));
+        // A page that is only a ring, with nothing behind it, and the sign itself.
+        let h = page(el("", "Loading", Some(0), Bounds::new(131, 386, 271, 488)));
+        assert!(!loading_in_front(&h, 4));
+        // What is drawn after it is in front of it.
+        let mut h = page(el("", "Loading", Some(0), Bounds::new(131, 386, 271, 488)));
+        h.nodes.push(el("", "Cancel", Some(0), Bounds::new(150, 500, 250, 540)));
+        assert!(!loading_in_front(&h, 5));
     }
 
     #[test]

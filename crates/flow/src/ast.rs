@@ -6,6 +6,7 @@ use std::time::Duration;
 use orbit_core::{PercentPoint, Platform, Relation};
 use orbit_driver::{Key, PermissionMode};
 
+use crate::run_on::RunOn;
 use crate::template::Template;
 
 /// The current (and only) flow format version.
@@ -33,6 +34,9 @@ pub struct Flow {
     pub env: Vec<(String, Template)>,
     pub data: Option<DataSource>,
     pub needs: Vec<String>,
+    /// Where and how this test runs. Only read for a test that is started itself, not for a
+    /// flow another one runs.
+    pub run_on: Option<RunOn>,
     pub timeout: Duration,
     pub defaults: Defaults,
     /// Show taps and swipes on the live preview while this flow runs.
@@ -167,6 +171,8 @@ pub enum Condition {
     Visible(SelectorSpec),
     NotVisible(SelectorSpec),
     Platform(Platform),
+    /// A phone or tablet (`true`), or an emulator or simulator (`false`).
+    RealDevice(bool),
     /// Every listed variable equals the value.
     Env(Vec<(String, Template)>),
     Expr(String),
@@ -331,5 +337,25 @@ impl StepKind {
             StepKind::Repeat { steps, .. } | StepKind::ForEach { steps, .. } => vec![steps],
             _ => Vec::new(),
         }
+    }
+
+    /// Whether the step only runs other steps, its own or a sub-flow's.
+    pub fn holds_steps(&self) -> bool {
+        matches!(self, StepKind::If { .. } | StepKind::Repeat { .. } | StepKind::ForEach { .. } | StepKind::Run { .. })
+    }
+
+    /// Whether the step itself looks at the screen or changes something on the device.
+    pub fn touches_device(&self) -> bool {
+        !self.holds_steps()
+            && !matches!(
+                self,
+                StepKind::Set(_)
+                    | StepKind::Script(_)
+                    | StepKind::Log(_)
+                    | StepKind::Fail(_)
+                    | StepKind::StartVideo(_)
+                    | StepKind::StopVideo
+                    | StepKind::Assert { check: AssertCheck::Expr(_), .. }
+            )
     }
 }

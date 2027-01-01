@@ -5,6 +5,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use orbit_core::DeviceId;
+use orbit_driver::in_use::{self, InUse, Using};
 use tokio::process::{Child, Command};
 
 use crate::setup::TeamState;
@@ -18,6 +20,8 @@ const SCHEME: &str =
 pub const RUNNER_BUNDLE: &str = "dev.orbit.runner.xctrunner";
 /// On real devices the test bundle id carries the signing team: App IDs are unique per team.
 const DEVICE_BUNDLE_PREFIX: &str = "dev.orbit.runner";
+/// Its first answer took over 30 s on GitHub's busy Mac.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(120);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 /// xcodebuild installs and starts the runner app: ~17 s measured on a warm simulator.
 const START_TIMEOUT: Duration = Duration::from_secs(180);
@@ -39,7 +43,7 @@ type Built = Arc<tokio::sync::OnceCell<Result<PathBuf, String>>>;
 #[derive(Debug, Default)]
 pub struct IosHost {
     built: std::sync::Mutex<std::collections::HashMap<BuildFor, Built>>,
-    simframes: tokio::sync::OnceCell<Result<PathBuf, String>>,
+    simframes: tokio::sync::OnceCell<PathBuf>,
 }
 
 impl IosHost {
@@ -49,15 +53,21 @@ impl IosHost {
 
     /// The `.xctestrun` file of a built helper, building it if this Xcode has none yet.
     pub async fn xctestrun(&self, kind: &BuildFor) -> Result<PathBuf, String> {
+        self.built_by(kind, || build(kind.clone())).await
+    }
+
+    async fn built_by<F>(&self, kind: &BuildFor, build: impl FnOnce() -> F) -> Result<PathBuf, String>
+    where
+        F: Future<Output = Result<PathBuf, String>>,
+    {
         let cell = {
             let mut map = self.built.lock().map_err(|_| "the iOS build cache lock is poisoned".to_string())?;
             Arc::clone(map.entry(kind.clone()).or_default())
         };
-        let built = cell.get_or_init(|| build(kind.clone())).await.clone();
-        // Signing fails until the person signs in to Xcode or picks another team: try again
-        // next time instead of repeating the old answer.
+        let built = cell.get_or_init(build).await.clone();
+        // The Mac was too busy, or the person has yet to sign in to Xcode or pick another team:
+        // try again next time instead of repeating the old answer.
         if built.is_err()
-            && matches!(kind, BuildFor::Device { .. })
             && let Ok(mut map) = self.built.lock()
             && map.get(kind).is_some_and(|c| Arc::ptr_eq(c, &cell))
         {
@@ -66,9 +76,9 @@ impl IosHost {
         built
     }
 
-    /// The simulator preview tool, compiled at most once per process.
+    /// The simulator preview tool, compiled once per process; a failure is not remembered.
     pub(crate) async fn simframes(&self) -> Result<PathBuf, String> {
-        self.simframes.get_or_init(crate::simframes::binary).await.clone()
+        self.simframes.get_or_try_init(crate::simframes::binary).await.cloned()
     }
 }
 
@@ -209,7 +219,7 @@ async fn output(cmd: &mut Command, timeout: Duration) -> Result<std::process::Ou
     let child = cmd.spawn().map_err(|e| format!("cannot run xcodebuild ({e}); install Xcode"))?;
     tokio::time::timeout(timeout, child.wait_with_output())
         .await
-        .map_err(|_| format!("xcodebuild did not finish within {timeout:?}"))?
+        .map_err(|_| format!("xcodebuild did not finish within {timeout:?}; the Mac may be busy: close other programs or wait a little, then try again"))?
         .map_err(|e| e.to_string())
 }
 
@@ -225,7 +235,7 @@ fn find_xctestrun(dir: &Path) -> Option<PathBuf> {
 
 /// Where the helper for `kind` is cached: one folder per Xcode version and helper source.
 async fn build_dir(kind: &BuildFor) -> Result<PathBuf, String> {
-    let version = output(Command::new("xcodebuild").arg("-version"), Duration::from_secs(30)).await?;
+    let version = output(Command::new("xcodebuild").arg("-version"), VERSION_TIMEOUT).await?;
     let version = String::from_utf8_lossy(&version.stdout).into_owned();
     let hash = fnv(&[SWIFT, PBXPROJ, SCHEME, &version]);
     Ok(match kind {
@@ -388,6 +398,8 @@ pub struct Runner {
     work: PathBuf,
     // Held for `kill_on_drop`. None: another Orbit's helper, used and left running.
     _child: Option<Child>,
+    // Tells other Orbits that this one is connected.
+    _in_use: Option<InUse>,
 }
 
 /// Where a running helper says how to reach it, so that a second Orbit (the app and the command
@@ -445,13 +457,14 @@ impl Runner {
     pub async fn start(host: &IosHost, on: &RunOn) -> Result<Self, String> {
         let udid = on.udid.as_str();
         let simulator = on.kind == BuildFor::Simulator;
+        let _in_use = in_use::hold(&in_use::folder(), &DeviceId::new(udid), Using::Open);
         let _starting = match share_file(udid) {
             Some(f) => crate::start_lock::acquire(&f.with_extension("lock"), START_TIMEOUT).await?,
             None => None,
         };
         if let Some((address, port)) = shared_helper(udid).await {
             let work = std::env::temp_dir().join(format!("orbit-ios-shared-{}-{udid}", std::process::id()));
-            return Ok(Self { port, address, udid: udid.to_string(), simulator, work, _child: None });
+            return Ok(Self { port, address, udid: udid.to_string(), simulator, work, _child: None, _in_use });
         }
         let xctestrun = host.xctestrun(&on.kind).await?;
         // A runner left over from a run that was killed would hold the simulator's test slot.
@@ -489,8 +502,15 @@ impl Runner {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot run xcodebuild ({e}); install Xcode"))?;
-        let mut runner =
-            Self { port, address: on.address.clone(), udid: udid.to_string(), simulator, work, _child: Some(child) };
+        let mut runner = Self {
+            port,
+            address: on.address.clone(),
+            udid: udid.to_string(),
+            simulator,
+            work,
+            _child: Some(child),
+            _in_use,
+        };
         let started = Instant::now();
         loop {
             if let Ok((200, _)) = crate::http::get(&on.address, port, "/ping", Duration::from_secs(2)).await {
@@ -570,6 +590,20 @@ fn free_port() -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Mac that was too busy once must not keep simulators from working until Orbit is restarted.
+    #[tokio::test]
+    async fn a_helper_that_could_not_be_built_is_built_the_next_time() {
+        let host = IosHost::new();
+        for kind in [BuildFor::Simulator, BuildFor::Device { udid: "A".into(), team: "T".into() }] {
+            let busy = host.built_by(&kind, || async { Err("too slow".to_string()) }).await;
+            assert_eq!(busy, Err("too slow".to_string()));
+            let built = host.built_by(&kind, || async { Ok(PathBuf::from("first")) }).await;
+            assert_eq!(built, Ok(PathBuf::from("first")), "{kind:?}");
+            let again = host.built_by(&kind, || async { Ok(PathBuf::from("second")) }).await;
+            assert_eq!(again, Ok(PathBuf::from("first")), "a good one is built once");
+        }
+    }
 
     #[test]
     fn an_expired_profile_means_build_again() {

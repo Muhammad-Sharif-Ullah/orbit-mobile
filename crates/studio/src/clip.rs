@@ -20,12 +20,18 @@ pub async fn save(film: Box<dyn Film>, project: &Path, name: &str) -> Result<Vec
     saved.map_err(|e| format!("no video: {e}"))
 }
 
-/// Move the videos of a run out of the folder the next run writes to.
-pub fn keep(files: &[PathBuf], project: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+/// Bring the videos of a run out of the folder the next run writes to: as a copy when that
+/// folder is a recorded run that can still be looked at, else moved.
+pub fn keep(files: &[PathBuf], project: &Path, name: &str, copy: bool) -> Result<Vec<PathBuf>, String> {
     let mut kept = Vec::new();
     for from in files.iter().filter(|f| f.extension().is_some_and(|e| e == "mp4")) {
         let to = next_file(project, FOLDER, name, "mp4")?;
-        std::fs::rename(from, &to).map_err(|e| format!("the video stays at {}: {e}", from.display()))?;
+        let done = if copy { std::fs::copy(from, &to).map(|_| ()) } else { std::fs::rename(from, &to) };
+        if let Err(e) = done {
+            // Only the placeholder, or half a copy.
+            let _ = std::fs::remove_file(&to);
+            return Err(format!("the video stays at {}: {e}", from.display()));
+        }
         kept.push(to);
     }
     Ok(kept)
@@ -52,8 +58,14 @@ mod tests {
         let (video, picture) = (dir.join("video.mp4"), dir.join("01-home.png"));
         std::fs::write(&video, "v").unwrap();
         std::fs::write(&picture, "p").unwrap();
-        let kept = keep(&[picture.clone(), video.clone()], &dir, "login-My-iPad").unwrap();
+        let files = [picture.clone(), video.clone()];
+        // A saved run that the next one deletes still shows its own video until then.
+        let kept = keep(&files, &dir, "login-My-iPad", true).unwrap();
         assert_eq!(kept, [dir.join("recordings/login-My-iPad-1.mp4")]);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "v");
+        assert!(video.exists());
+        let kept = keep(&files, &dir, "login-My-iPad", false).unwrap();
+        assert_eq!(kept, [dir.join("recordings/login-My-iPad-2.mp4")]);
         assert!(picture.exists() && !video.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

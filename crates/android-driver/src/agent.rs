@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use orbit_adb::{Adb, AdbError};
+use orbit_core::DeviceId;
+use orbit_driver::in_use::{self, InUse, Using};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
@@ -52,11 +54,13 @@ impl AgentError {
 pub struct Wire<W, R> {
     w: W,
     r: BufReader<R>,
+    /// A request was sent and its answer not read to the end.
+    unanswered: bool,
 }
 
 impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Wire<W, R> {
     pub fn new(w: W, r: R) -> Self {
-        Self { w, r: BufReader::new(r) }
+        Self { w, r: BufReader::new(r), unanswered: false }
     }
 
     /// Read lines until one that starts with `prefix` (stray output is skipped).
@@ -75,7 +79,13 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Wire<W, R> {
     }
 
     /// Send one request line and read its response body.
+    ///
+    /// The caller may drop this future at any point. The wire then refuses further requests:
+    /// the answer still on its way would be taken for theirs.
     pub async fn request(&mut self, line: &str, timeout: Duration) -> Result<Vec<u8>, AgentError> {
+        if std::mem::replace(&mut self.unanswered, true) {
+            return Err(AgentError::Io("an earlier request was given up before its answer came".into()));
+        }
         let exchange = async {
             self.w.write_all(line.as_bytes()).await.map_err(|e| AgentError::Io(e.to_string()))?;
             self.w.write_all(b"\n").await.map_err(|e| AgentError::Io(e.to_string()))?;
@@ -94,7 +104,9 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Wire<W, R> {
             Ok(body)
         };
         // On timeout the future is dropped mid-exchange; the caller must discard this wire.
-        tokio::time::timeout(timeout, exchange).await.unwrap_or(Err(AgentError::Timeout(timeout)))
+        let answer = tokio::time::timeout(timeout, exchange).await.unwrap_or(Err(AgentError::Timeout(timeout)));
+        self.unanswered = answer.as_ref().is_err_and(AgentError::is_broken);
+        answer
     }
 }
 
@@ -103,6 +115,8 @@ pub struct AgentConn {
     wire: Wire<ChildStdin, ChildStdout>,
     // Held for `kill_on_drop`.
     _child: Child,
+    // Tells other Orbits that this one is connected.
+    _in_use: Option<InUse>,
 }
 
 impl std::fmt::Debug for AgentConn {
@@ -111,15 +125,24 @@ impl std::fmt::Debug for AgentConn {
     }
 }
 
+/// The program in the jar to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    /// Screen reads and input.
+    Agent,
+    /// Live pictures of the screen, which never wait for a step.
+    Pictures,
+}
+
 impl AgentConn {
     /// Push the jar if this version is not on the device yet, start it, wait until it is ready.
-    pub async fn start(adb: &Adb, serial: &str) -> Result<Self, AgentError> {
-        tokio::time::timeout(START_TIMEOUT, Self::start_inner(adb, serial))
+    pub async fn start(adb: &Adb, serial: &str, program: Program) -> Result<Self, AgentError> {
+        tokio::time::timeout(START_TIMEOUT, Self::start_inner(adb, serial, program))
             .await
             .unwrap_or(Err(AgentError::Start(format!("no answer within {START_TIMEOUT:?}"))))
     }
 
-    async fn start_inner(adb: &Adb, serial: &str) -> Result<Self, AgentError> {
+    async fn start_inner(adb: &Adb, serial: &str, program: Program) -> Result<Self, AgentError> {
         let remote = remote_path();
         let present = adb
             .shell(serial, &format!("test -f {remote} && echo present; true"), orbit_adb::SHORT)
@@ -128,7 +151,7 @@ impl AgentConn {
         if !present.contains("present") {
             push_jar(adb, serial, &remote).await?;
         }
-        let cmd = format!("CLASSPATH={remote} app_process / dev.orbit.agent.Agent");
+        let cmd = format!("CLASSPATH={remote} app_process / dev.orbit.agent.{program:?}");
         let mut child = adb.spawn(&["-s", serial, "shell", &cmd]).map_err(start_err)?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(AgentError::Start("adb gave no pipes".into()));
@@ -138,7 +161,8 @@ impl AgentConn {
         if let Some(reason) = first.strip_prefix("FAILED ") {
             return Err(AgentError::Start(reason.to_string()));
         }
-        Ok(Self { wire, _child: child })
+        let _in_use = in_use::hold(&in_use::folder(), &DeviceId::new(serial), Using::Open);
+        Ok(Self { wire, _child: child, _in_use })
     }
 
     pub async fn request(&mut self, line: &str, timeout: Duration) -> Result<Vec<u8>, AgentError> {
@@ -222,6 +246,20 @@ mod tests {
         let mut w = Wire::new(host_w, host_r);
         let err = w.request("DUMP", Duration::from_millis(50)).await.unwrap_err();
         assert!(matches!(err, AgentError::Timeout(_)) && err.is_broken());
+    }
+
+    /// A request given up half-way (a cancelled run, a picture that took too long) leaves its
+    /// answer in the pipe. The next request must not take it for its own.
+    #[tokio::test]
+    async fn a_dropped_request_never_answers_the_next_one() {
+        let (host_w, _agent_r) = tokio::io::duplex(1024);
+        let (mut agent_w, host_r) = tokio::io::duplex(1024);
+        let mut w = Wire::new(host_w, host_r);
+        let given_up = tokio::time::timeout(Duration::from_millis(20), w.request("SHOT", Duration::from_secs(5))).await;
+        assert!(given_up.is_err());
+        agent_w.write_all(b"OK 7\npicture").await.unwrap();
+        let err = w.request("DUMP", Duration::from_millis(200)).await.unwrap_err();
+        assert!(err.is_broken(), "{err}");
     }
 
     #[tokio::test]

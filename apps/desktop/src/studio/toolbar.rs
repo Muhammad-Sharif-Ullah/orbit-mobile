@@ -29,17 +29,18 @@ impl Studio {
             let p = self.doc.path();
             p.strip_prefix(&self.root).unwrap_or(p).display().to_string()
         };
+        let short = window.viewport_size().width < px(1160.);
         let mut crumbs = div()
             .flex()
             .items_center()
             .gap_1()
             .min_w_0()
             .text_color(c(MUTED))
-            .child(div().child(project))
-            .child(div().text_color(c(FAINT)).child("›"));
+            // A short bar keeps the file's name.
+            .when(!short, |d| d.child(div().truncate().child(project)).child(div().text_color(c(FAINT)).child("›")));
         // A deep path keeps its last folders, which tell files apart.
         let mut parts: Vec<&str> = file.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-        if window.viewport_size().width < px(1160.) {
+        if short {
             parts.drain(..parts.len().saturating_sub(1));
         } else if parts.len() > 3 {
             parts.splice(..parts.len() - 3, ["…"]);
@@ -52,12 +53,18 @@ impl Studio {
             crumbs = crumbs.child(
                 div()
                     .truncate()
-                    .when(last, |d| d.flex_shrink_0().text_color(c(TEXT)).font_weight(FontWeight::MEDIUM))
+                    .relative()
+                    .when(last, |d| d.child(self.part_of("title", "file")))
+                    .when(last, |d| d.flex_shrink(0.1).text_color(c(TEXT)).font_weight(FontWeight::MEDIUM))
                     .child(part.to_string()),
             );
         }
         if self.dirty {
-            crumbs = crumbs.child(div().ml_1().text_xs().text_color(c(FAINT)).child("● unsaved"));
+            crumbs = crumbs.child(div().flex_none().ml_1().text_xs().text_color(c(FAINT)).child(if short {
+                "●"
+            } else {
+                "● unsaved"
+            }));
         }
 
         let focused = self.search_focus.is_focused(window);
@@ -72,7 +79,13 @@ impl Studio {
                 s.search_focus.focus(window, cx);
                 cx.notify();
             }))
-            .w(px(if narrow && !focused && self.search.is_empty() { 36. } else { 220. }))
+            .w(px(if narrow && !focused && self.search.is_empty() {
+                36.
+            } else if short {
+                170.
+            } else {
+                220.
+            }))
             .flex_shrink(1.)
             .min_w(px(if narrow { 36. } else { 90. }))
             .h(px(30.))
@@ -130,6 +143,13 @@ impl Studio {
                 s.open_menu(Menu::Device, at, cx);
             }));
 
+        // Where Run goes when it is not the selected device, and who said so.
+        let named = self.named_devices().filter(|_| !running);
+        let from = |by_test: bool| if by_test { "as the test says" } else { "as ticked in Devices" };
+        let where_to = named
+            .as_ref()
+            .filter(|_| f32::from(window.viewport_size().width) >= 1240.)
+            .map(|(_, by_test)| div().flex_none().pr_1().text_xs().text_color(c(FAINT)).child(from(*by_test)));
         let run_button = if running {
             button_icon(
                 "stop",
@@ -143,11 +163,18 @@ impl Studio {
             button_icon(
                 "run",
                 Some(Icon::Play),
-                "Run Test",
+                match &named {
+                    Some((names, _)) => SharedString::from(format!("Run on {}", names.len())),
+                    None => SharedString::from("Run Test"),
+                },
                 Kind::Primary,
-                has_device && has_steps,
+                (has_device || named.is_some()) && has_steps,
                 cx.listener(|s, _: &ClickEvent, _, cx| s.run_flow(false, cx)),
             )
+            .when_some(named.as_ref(), |d, (names, by_test)| {
+                let tip = format!("Runs on {}, {}", names.join(", "), from(*by_test));
+                d.tooltip(crate::theme::tip_text(tip.into()))
+            })
         };
         let fold = |id: &'static str, label: &'static str, glyph: Icon, split: Split, open: bool| {
             let lit = if open { TEXT } else { FAINT };
@@ -188,6 +215,7 @@ impl Studio {
                     .relative()
                     .min_w(px(PATH_MIN))
                     .child(measure_path)
+                    .child(self.room("title"))
                     .h(px(30.))
                     .px_3()
                     .flex()
@@ -211,6 +239,7 @@ impl Studio {
                     .items_center()
                     .gap(px(2.))
                     .child(measure)
+                    .children(where_to)
                     .child(run_button.rounded_full())
                     .child(icon_button(
                         "run-more",

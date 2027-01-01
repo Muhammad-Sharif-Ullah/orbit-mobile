@@ -21,6 +21,16 @@ fn circle(x: f32, y: f32, r: f32) -> Div {
     div().absolute().left(px(x - r)).top(px(y - r)).size(px(2. * r)).rounded_full()
 }
 
+/// A beating dot: this goes on now.
+pub(super) fn running_dot(id: impl Into<ElementId>) -> impl IntoElement {
+    let beat = Animation::new(Duration::from_millis(1400)).repeat().with_max_fps(FPS);
+    div().relative().flex_none().size(px(10.)).with_animation(id, beat, |dot, t| {
+        let glow = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
+        dot.child(circle(5., 5., 3. + 2. * glow).bg(alpha(ACCENT, 0.35 * (1. - glow) + 0.1)))
+            .child(circle(5., 5., 3.).bg(alpha(ACCENT, 0.55 + 0.45 * glow)))
+    })
+}
+
 /// The animated phone, `h` pixels high.
 pub(super) fn waking_phone(id: impl Into<ElementId>, h: f32) -> impl IntoElement {
     let w = h * 1.15;
@@ -120,7 +130,8 @@ impl Studio {
             // Always there, so that the phone does not jump when the hint appears.
             .child(
                 div()
-                    .h(px(18.))
+                    .w_full()
+                    .min_h(px(18.))
                     .text_xs()
                     .text_center()
                     .text_color(c(if hint.is_empty() { FAINT } else { MUTED }))

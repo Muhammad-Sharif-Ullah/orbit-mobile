@@ -21,6 +21,7 @@ pub enum Icon {
     Collapse,
     Refresh,
     Play,
+    Pause,
     Stop,
     ArrowUp,
     ArrowDown,
@@ -91,6 +92,7 @@ impl Icon {
             Icon::Collapse => "collapse",
             Icon::Refresh => "refresh",
             Icon::Play => "play",
+            Icon::Pause => "pause",
             Icon::Stop => "stop",
             Icon::ArrowUp => "arrow-up",
             Icon::ArrowDown => "arrow-down",
@@ -174,6 +176,9 @@ impl Icon {
                 r##"<path d="M20 11a8 8 0 0 0-14.9-3.5L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14.9 3.5L20 15"/><path d="M20 20v-5h-5"/>"##
             }
             Icon::Play => r##"<path d="M7 4.5v15l12-7.5z" fill="#000"/>"##,
+            Icon::Pause => {
+                r##"<rect x="6" y="5" width="4" height="14" rx="1" fill="#000"/><rect x="14" y="5" width="4" height="14" rx="1" fill="#000"/>"##
+            }
             Icon::Stop => r##"<rect x="6" y="6" width="12" height="12" rx="1.5" fill="#000"/>"##,
             Icon::ArrowUp => r##"<path d="M12 19V5M6 11l6-6 6 6"/>"##,
             Icon::ArrowDown => r##"<path d="M12 5v14M6 13l6 6 6-6"/>"##,
@@ -269,7 +274,7 @@ impl Icon {
         }
     }
 
-    const ALL: [Icon; 63] = [
+    const ALL: [Icon; 64] = [
         Icon::Home,
         Icon::Files,
         Icon::Devices,
@@ -283,6 +288,7 @@ impl Icon {
         Icon::Collapse,
         Icon::Refresh,
         Icon::Play,
+        Icon::Pause,
         Icon::Stop,
         Icon::ArrowUp,
         Icon::ArrowDown,

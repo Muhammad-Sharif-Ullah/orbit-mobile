@@ -27,7 +27,7 @@ jobs:
 
       - name: Install orbit
         run: |
-          version=0.2.0
+          version=0.3.0
           file=orbit-cli-$version-linux-x64.tar.gz
           base=https://github.com/Muhammad-Sharif-Ullah/orbit-mobile/releases/download/v$version
           curl -fsSLO "$base/$file"

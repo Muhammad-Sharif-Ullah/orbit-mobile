@@ -19,12 +19,19 @@ pictures = ["gpui/test-support", "gpui_platform/test-support"]
 orbit-core.workspace = true
 orbit-driver.workspace = true
 orbit-flow.workspace = true
+orbit-mock.workspace = true
+orbit-report.workspace = true
+orbit-runlog.workspace = true
+serde_json.workspace = true
 orbit-runner.workspace = true
 orbit-scheduler.workspace = true
 orbit-studio.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 anyhow.workspace = true
+# The local time of a saved run (GPUI links it already).
+jiff = "0.2.46"
+async-trait.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 # For pictures without compression and the window icon (GPUI takes them as an `image`, and links it already).

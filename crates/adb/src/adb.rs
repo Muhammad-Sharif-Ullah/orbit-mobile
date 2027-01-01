@@ -42,22 +42,24 @@ fn exe_name() -> &'static str {
     if cfg!(windows) { "adb.exe" } else { "adb" }
 }
 
-/// Places adb usually lives, in the order they are tried after `ORBIT_ADB` and `PATH`.
-fn sdk_candidates() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(v) = std::env::var_os(var) {
-            dirs.push(PathBuf::from(v).join("platform-tools"));
-        }
-    }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-    if let Some(home) = &home {
-        dirs.push(home.join("Library/Android/sdk/platform-tools")); // macOS (Android Studio)
-        dirs.push(home.join("Android/Sdk/platform-tools")); // Linux (Android Studio)
+/// SDK folders: those named by environment variables, then the usual ones.
+pub(crate) fn sdk_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let named = ["ANDROID_HOME", "ANDROID_SDK_ROOT"].into_iter().filter_map(std::env::var_os).map(PathBuf::from);
+    let mut usual = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) {
+        usual.push(home.join("Library/Android/sdk")); // macOS (Android Studio)
+        usual.push(home.join("Android/Sdk")); // Linux (Android Studio)
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local).join("Android").join("Sdk").join("platform-tools")); // Windows
+        usual.push(PathBuf::from(local).join("Android").join("Sdk")); // Windows
     }
+    (named.collect(), usual)
+}
+
+/// Places adb usually lives, in the order they are tried after `ORBIT_ADB` and `PATH`.
+fn sdk_candidates() -> Vec<PathBuf> {
+    let (named, usual) = sdk_dirs();
+    let mut dirs: Vec<PathBuf> = named.into_iter().chain(usual).map(|d| d.join("platform-tools")).collect();
     if cfg!(target_os = "macos") {
         // Homebrew: an app opened from its icon does not get the terminal's PATH.
         dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
@@ -270,6 +272,8 @@ impl Adb {
     /// inherit them, and reading a pipe the server keeps open never finishes (seen with adb on
     /// Windows). Starting it here first means later calls never start it.
     pub async fn start_server(&self) -> Result<(), AdbError> {
+        #[cfg(windows)]
+        keep_own_output();
         let mut cmd = Command::new(&self.binary);
         cmd.arg("start-server").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
         #[cfg(windows)]
@@ -284,6 +288,24 @@ impl Adb {
             }),
             Ok(Err(source)) => Err(AdbError::Spawn { path: self.binary.clone(), source }),
             Err(_) => Err(AdbError::Timeout { args: "start-server".into(), after: LONG }),
+        }
+    }
+}
+
+/// Keeps the server from inheriting Orbit's own output. Windows hands a child every inheritable
+/// handle, also with its own output set to nothing: a program that reads Orbit's output (a
+/// script, a CI job) would then wait for as long as the server runs. Children that are meant to
+/// write to Orbit's output still do: Rust gives them a copy.
+#[cfg(windows)]
+fn keep_own_output() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: both calls take plain values. A missing or closed handle makes the second one
+        // fail, which changes nothing.
+        #[allow(unsafe_code)]
+        unsafe {
+            SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
         }
     }
 }

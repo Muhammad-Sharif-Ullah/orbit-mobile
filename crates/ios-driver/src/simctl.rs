@@ -56,6 +56,15 @@ pub async fn xcrun_output(args: &[&str], timeout: Duration) -> Result<String, St
     tool_output("xcrun", args, timeout).await
 }
 
+/// The version in the `Info.plist` of an installed app.
+pub async fn bundle_version(bundle: &std::path::Path) -> Option<String> {
+    let plist = bundle.join("Info.plist");
+    let args = ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", plist.to_str()?];
+    let out = tool_output("plutil", &args, Duration::from_secs(5)).await.ok()?;
+    let v = out.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
 /// The active Xcode's Developer folder (`DEVELOPER_DIR`, else `xcode-select -p`).
 pub async fn developer_dir() -> Result<String, String> {
     if let Some(d) = std::env::var_os("DEVELOPER_DIR") {

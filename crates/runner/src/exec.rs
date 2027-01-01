@@ -4,13 +4,15 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use orbit_core::secrets::Secrets;
 use orbit_core::{
-    Bounds, FlowStatus, Hierarchy, PercentPoint, Platform, Point, RunEvent, Size, StepStatus, TouchKind,
+    Bounds, FlowStatus, Hierarchy, Moment, PercentPoint, Platform, Point, RunEvent, Size, StepStatus, TouchKind,
     format_duration,
 };
-use orbit_driver::{AlertKind, Driver, DriverError, Film, Key, LaunchOptions};
+use orbit_driver::{AlertKind, Driver, DriverError, Film, Key, LaunchOptions, in_use};
 use orbit_flow::ast::{
     AppId, AssertCheck, Condition, Defaults, Direction, ForEachItems, SelectorSpec, Step, StepKind, TextSpec,
 };
@@ -19,6 +21,8 @@ use orbit_flow::{Scope, Template, Value};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::app_log;
+use crate::picture::Pictures;
 use crate::wait::SettleTracker;
 use crate::{EventSink, FlowResult, Job, Metrics, RunConfig, StepRecord, Video};
 
@@ -84,13 +88,40 @@ pub(crate) struct Exec {
     /// The latest read showed a permission dialog.
     dialog_open: bool,
     keyboard_maybe_open: bool,
+    /// A loading sign outlasted the wait for it: no step waits for one again.
+    loading_stays: bool,
     screen: Option<Size>,
+    /// Whether this is a phone or tablet, not an emulator or simulator. Asked once, when needed.
+    real_device: Option<bool>,
     apps: Vec<AppId>,
     shots: u32,
     film: Option<Filming>,
     /// The app being measured; the sampler follows it when a step launches another.
     perf_app: Option<tokio::sync::watch::Sender<Option<String>>>,
+    /// The first step is over: what is open now is what the test tests.
+    begun: Arc<AtomicBool>,
     perf: Option<crate::perf::PerfSummary>,
+    /// Values that must not be written to a file.
+    secrets: Secrets,
+    folder: PathBuf,
+    /// When the run is recorded.
+    pictures: Option<Pictures>,
+    /// The app's own log, when the run is recorded, and which app that is.
+    app_log: Option<app_log::Recording>,
+    log_of: Option<String>,
+    /// The step being run and whether its touch was shown already.
+    touching: (String, bool),
+    /// When the last step had ended.
+    ended: Option<Instant>,
+    /// Time spent on pictures so far: not the test's own.
+    looking: Duration,
+}
+
+/// When a step began, and how much time pictures had taken by then.
+#[derive(Clone, Copy)]
+struct StepClock {
+    began: Instant,
+    looked: Duration,
 }
 
 /// A video being recorded.
@@ -108,6 +139,10 @@ const SAVE_VIDEO: Duration = Duration::from_secs(300);
 /// How often performance is read, and how long one reading may take.
 const PERF_EVERY: Duration = Duration::from_secs(1);
 const PERF_READ: Duration = Duration::from_secs(5);
+/// How long a recorded run waits for the version of the app.
+const APP_VERSION: Duration = Duration::from_secs(3);
+/// How long it waits for the elements of a failed step that had not read any.
+const LATE_ELEMENTS: Duration = Duration::from_secs(2);
 /// A screen confirmed still this short a time ago is not read again for the next step: a step
 /// that confirms it itself touches it just as soon after its last read.
 const STILL_FOR: Duration = Duration::from_millis(100);
@@ -130,6 +165,10 @@ impl Exec {
             vars: Default::default(),
             platform: platform.into(),
         };
+        let mut secrets = Secrets::default();
+        for (k, v) in scope.row.iter().flatten() {
+            secrets.add(k, v);
+        }
         let mut defaults = job.flow.defaults.clone();
         if let Some(t) = cfg.step_timeout {
             defaults.timeout = t;
@@ -155,13 +194,35 @@ impl Exec {
             still: None,
             dialog_open: false,
             keyboard_maybe_open: false,
+            loading_stays: false,
             screen: None,
+            real_device: None,
             apps,
             shots: 0,
             film: None,
             perf_app: None,
+            begun: Arc::default(),
+            app_log: None,
+            log_of: None,
             perf: None,
+            secrets,
+            folder: PathBuf::new(),
+            pictures: None,
+            touching: Default::default(),
+            looking: Duration::ZERO,
+            ended: None,
         }
+    }
+
+    /// The app under test and its version, for the record.
+    async fn tested_app(&self) -> (Option<String>, Option<String>) {
+        let Ok(app) = self.current_app() else { return (None, None) };
+        let version = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            r = tokio::time::timeout(APP_VERSION, self.driver.app_version(&app)) => r.ok().and_then(Result::ok).flatten(),
+        };
+        (Some(app), version)
     }
 
     fn device(&self) -> orbit_core::DeviceId {
@@ -170,12 +231,35 @@ impl Exec {
 
     pub(crate) async fn run(mut self) -> FlowResult {
         let flow = Arc::clone(&self.job.flow);
+        let _testing =
+            self.driver.in_use_folder().and_then(|f| in_use::hold(&f, self.driver.id(), in_use::Using::Testing));
+        self.share_secrets();
+        self.folder = self.choose_folder();
+        let (mut app, mut app_version) = (None, None);
+        let (mut warmed, mut opened) = (None, None);
+        if self.cfg.record {
+            let warm = crate::picture::warm_up(&self.driver, &self.cancel);
+            let log_of = self.current_app().ok();
+            let log = async {
+                match &log_of {
+                    Some(app) => Some(app_log::open(&self.driver, app, &self.cancel).await),
+                    None => None,
+                }
+            };
+            ((app, app_version), warmed, opened) = tokio::join!(self.tested_app(), warm, log);
+            self.log_of = log_of;
+            // Getting ready is not part of the test.
+            self.start = Instant::now();
+            self.deadline = self.start + flow.timeout;
+        }
         self.events.send(RunEvent::JobStarted {
             job: self.job.id,
             device: self.device(),
             flow: flow.name.clone(),
             row: self.job.row.as_ref().map(|r| r.label.clone()),
             attempt: self.job.attempt,
+            app,
+            app_version,
         });
 
         // Shell variables `ORBIT_<NAME>` fill `${NAME}` (secrets stay out of flow files), below
@@ -211,6 +295,24 @@ impl Exec {
             }
         }
 
+        for (k, v) in &self.scope.env {
+            self.secrets.add(k, v);
+        }
+        self.share_secrets();
+        self.folder = self.choose_folder();
+        if self.cfg.record {
+            let (driver, vault) = (Arc::clone(&self.driver), self.cfg.vault.clone());
+            self.pictures = Some(Pictures::new(driver, warmed, &self.folder, self.job.attempt, vault.clone()));
+            let whose = app_log::Whose {
+                job: self.job.id,
+                device: self.device(),
+                attempt: self.job.attempt,
+                start: self.start,
+                folder: self.folder.clone(),
+            };
+            self.app_log = Some(app_log::Recording::start(whose, opened, self.events.clone(), vault));
+        }
+
         if self.cfg.video != Video::Off {
             let if_failed = self.cfg.video == Video::Failed;
             // A test is worth more than its video: go on without.
@@ -220,7 +322,7 @@ impl Exec {
             }
         }
 
-        let sampler = self.cfg.perf.then(|| self.start_sampler());
+        let sampler = self.cfg.perf.then(|| self.start_sampler(starts_the_app(&flow, self.cfg.start_at)));
         let start = self.cfg.start_at;
         let mut outcome = if start == 0 { self.exec_steps(&flow.setup, "setup", 0).await } else { Outcome::Pass };
         for (i, step) in flow.steps.iter().enumerate() {
@@ -256,13 +358,83 @@ impl Exec {
         if let Err(e) = self.save_film().await {
             self.log(e);
         }
+        // What follows only completes the record.
+        self.ended = Some(Instant::now());
+        let log = self.app_log.take().map(app_log::Recording::end);
         if let Some((stop, task)) = sampler {
             stop.cancel();
             if let Ok((samples, missing)) = task.await {
-                self.perf = Some(crate::perf::PerfSummary::new(samples, &self.records, missing));
+                let perf = crate::perf::PerfSummary::new(samples, &self.records, missing);
+                if self.cfg.record && !perf.missing.is_empty() {
+                    let (job, device) = (self.job.id, self.device());
+                    self.events.send(RunEvent::NotMeasured { job, device, missing: perf.missing.clone() });
+                }
+                self.perf = Some(perf);
             }
         }
+        if let Some(p) = self.pictures.take()
+            && let Err(e) = p.finish().await
+        {
+            self.log(format!("some pictures of the steps could not be saved: {e}"));
+        }
+        if let Some(log) = log {
+            let _ = log.await;
+        }
         self.finish(outcome)
+    }
+
+    /// The app of the log is about to go away: take its last news. Not part of the test's time.
+    async fn leave_app_log(&mut self) {
+        let Some(log) = &self.app_log else { return };
+        let t0 = Instant::now();
+        log.leave().await;
+        self.not_the_tests(t0.elapsed());
+    }
+
+    /// Read the log of `app`, which is there only now. Not part of the test's time.
+    async fn follow_app_log(&mut self, app: &str) {
+        let Some(log) = &self.app_log else { return };
+        let t0 = Instant::now();
+        log.follow(app_log::open(&self.driver, app, &self.cancel).await);
+        self.log_of = Some(app.to_string());
+        self.not_the_tests(t0.elapsed());
+    }
+
+    /// Time that went into the record.
+    fn not_the_tests(&mut self, took: Duration) {
+        self.looking += took;
+        self.deadline += took;
+    }
+
+    /// Let the whole run know the secrets of this job, before anything with them in it is sent.
+    fn share_secrets(&self) {
+        self.cfg.vault.extend(&self.secrets);
+    }
+
+    /// Show what is on the screen now, when the run is recorded.
+    async fn show(&mut self, path: &str, moment: Moment) {
+        let Some(mut pictures) = self.pictures.take() else { return };
+        let t0 = Instant::now();
+        let mut elements = self.settle.last().cloned();
+        if elements.is_none() && moment == Moment::Failure {
+            let read = tokio::time::timeout(LATE_ELEMENTS, self.guard(self.driver.hierarchy())).await;
+            elements = read.ok().and_then(Result::ok);
+        }
+        let shown = pictures.take(elements, &self.cancel).await;
+        self.pictures = Some(pictures);
+        let took = t0.elapsed();
+        self.not_the_tests(took);
+        self.events.send(RunEvent::Screen {
+            job: self.job.id,
+            device: self.device(),
+            path: path.to_string(),
+            moment,
+            picture: shown.picture.map(|p| p.display().to_string()),
+            elements: shown.elements.map(|p| p.display().to_string()),
+            screen: shown.screen.or(self.screen),
+            missing: shown.missing,
+            took_ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+        });
     }
 
     /// Reads the app about once a second until stopped. A reading that fails is skipped: the app
@@ -270,15 +442,22 @@ impl Exec {
     #[allow(clippy::type_complexity)]
     fn start_sampler(
         &mut self,
+        starts_app: bool,
     ) -> (CancellationToken, tokio::task::JoinHandle<(Vec<crate::perf::Sample>, Vec<String>)>) {
         let (tx, mut app) = tokio::sync::watch::channel(self.current_app().ok());
         self.perf_app = Some(tx);
         let stop = self.cancel.child_token();
         let (driver, events, start, job) = (Arc::clone(&self.driver), self.events.clone(), self.start, self.job.id);
         let device = self.device();
+        let target_fps = self.cfg.target_fps;
         let token = stop.clone();
+        let begun = Arc::clone(&self.begun);
         let task = tokio::spawn(async move {
-            let mut sampler = crate::perf::Sampler::default();
+            let mut sampler = crate::perf::Sampler::new(target_fps);
+            if starts_app {
+                sampler = sampler.skip_the_copy_before();
+            }
+            let mut first = true;
             let (mut samples, mut missing) = (Vec::new(), Vec::<String>::new());
             let mut tick = tokio::time::interval(PERF_EVERY);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -293,9 +472,16 @@ impl Exec {
                 if let Some(id) = id {
                     if measured.as_ref() != Some(&id) {
                         // Another app: its counters start from zero.
-                        sampler = crate::perf::Sampler::default();
+                        if !std::mem::take(&mut first) {
+                            sampler = crate::perf::Sampler::new(target_fps);
+                        }
                         measured = Some(id.clone());
                     }
+                    if begun.load(Ordering::SeqCst) {
+                        sampler.nothing_from_before();
+                    }
+                    // Most is read at the start of a reading; the rest of it can take seconds.
+                    let at = start.elapsed();
                     match tokio::time::timeout(PERF_READ, driver.app_stats(&id)).await {
                         Ok(Ok(stats)) => {
                             for m in &stats.missing {
@@ -303,7 +489,7 @@ impl Exec {
                                     missing.push(m.clone());
                                 }
                             }
-                            if let Some(s) = sampler.add(start.elapsed(), stats) {
+                            if let Some(s) = sampler.add(at, stats) {
                                 events.send(RunEvent::PerfSample {
                                     job,
                                     device: device.clone(),
@@ -314,6 +500,9 @@ impl Exec {
                                     tx: s.tx,
                                     frames: s.frames,
                                     janky: s.janky,
+                                    gaps: s.gaps.clone(),
+                                    refresh_us: s.refresh_us,
+                                    servers: s.servers.clone(),
                                 });
                                 samples.push(s);
                             }
@@ -322,6 +511,7 @@ impl Exec {
                             missing.push(format!("performance: {detail}"));
                             break;
                         }
+                        Ok(Err(DriverError::AppNotRunning { net, .. })) => sampler.not_running(at, net),
                         // Not running yet, or gone for a moment: try again next time.
                         Ok(Err(_)) | Err(_) => {}
                     }
@@ -351,7 +541,7 @@ impl Exec {
         tokio::fs::create_dir_all(&dir).await.map_err(|e| cannot(format!("{}: {e}", dir.display())))?;
         // A retry writes to the same folder.
         let again = if self.job.attempt > 1 { format!("-attempt{}", self.job.attempt) } else { String::new() };
-        let file = dir.join(format!("{:02}-{}{again}.mp4", self.shots, sanitize(&name)));
+        let file = dir.join(format!("{:02}-{}{again}.mp4", self.shots, self.file_name(&name)));
         let files = match tokio::time::timeout(SAVE_VIDEO, film.save(&file)).await {
             Ok(r) => r.map_err(|e| cannot(e.to_string()))?,
             Err(_) => return Err(cannot("the device took too long; film a shorter part".into())),
@@ -362,8 +552,18 @@ impl Exec {
         Ok(())
     }
 
+    /// Part of the name of a file or folder, which must not show a secret either.
+    fn file_name(&self, name: &str) -> String {
+        sanitize(&self.cfg.vault.hide(name))
+    }
+
+    /// Where the files of this job go. Decided once: a secret learned later must not move them.
     fn artifacts_dir(&self) -> PathBuf {
-        let job = format!("{}-{}", self.job.id, sanitize(&self.job.flow.name));
+        self.folder.clone()
+    }
+
+    fn choose_folder(&self) -> PathBuf {
+        let job = format!("{}-{}", self.job.id, self.file_name(&self.job.flow.name));
         self.cfg.artifacts_dir.join(self.device().file_safe()).join(job)
     }
 
@@ -384,7 +584,7 @@ impl Exec {
             Outcome::Error(_) => FlowStatus::Error,
             Outcome::Cancelled => FlowStatus::Cancelled,
         };
-        let duration = self.start.elapsed();
+        let duration = self.ended.unwrap_or_else(Instant::now) - self.start;
         let result = FlowResult {
             job: self.job.id,
             device: self.device(),
@@ -398,6 +598,7 @@ impl Exec {
             metrics: self.metrics,
             artifacts: self.artifacts,
             perf: self.perf,
+            secrets: self.secrets,
         };
         self.events.send(RunEvent::JobFinished {
             job: result.job,
@@ -447,7 +648,11 @@ impl Exec {
     }
 
     /// Say where the finger goes next, for a pointer on the live preview.
-    fn touch(&self, kind: TouchKind, at: Point, to: Option<Point>, took: Duration) {
+    async fn touch(&mut self, kind: TouchKind, at: Point, to: Option<Point>, took: Duration) {
+        if !std::mem::replace(&mut self.touching.1, true) {
+            let path = self.touching.0.clone();
+            self.show(&path, Moment::Touch).await;
+        }
         if self.job.flow.show_touches {
             let duration_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
             let (job, device, screen) = (self.job.id, self.device(), self.screen);
@@ -501,7 +706,9 @@ impl Exec {
         let mut interval = self.cfg.settle.poll_min;
         let mut first_hit: Option<Instant> = None;
         loop {
+            let asked = Instant::now();
             let h = self.hierarchy().await?;
+            let read = asked.elapsed();
             let alert = self.driver.detect_alert(&h);
             self.dialog_open = matches!(&alert, Some(a) if a.kind == AlertKind::Permission);
             if let Some(alert) = alert {
@@ -547,7 +754,7 @@ impl Exec {
                 interval = self.cfg.settle.settle_interval();
             }
             self.sleep(interval.min(deadline - now)).await?;
-            interval = self.cfg.settle.next_interval(interval);
+            interval = self.cfg.settle.next_interval(interval, read);
         }
     }
 
@@ -585,7 +792,7 @@ impl Exec {
     /// [`Self::locate`] for a touch. A system dialog slides in: the place read on its way is not
     /// where the button ends, so let it arrive and look again.
     async fn locate_to_touch(&mut self, spec: &SelectorSpec, timeout: Duration) -> R<(Point, Option<Bounds>)> {
-        let found = self.locate(spec, timeout).await?;
+        let found = self.find_place(spec, timeout, true).await?;
         if !self.dialog_open {
             return Ok(found);
         }
@@ -597,23 +804,45 @@ impl Exec {
         self.settle.reset();
         self.still = None;
         self.acted = Some(Instant::now());
-        self.locate(spec, timeout).await
+        self.find_place(spec, timeout, true).await
     }
 
     /// Wait for an element and return the point to touch.
     async fn locate(&mut self, spec: &SelectorSpec, timeout: Duration) -> R<(Point, Option<Bounds>)> {
+        self.find_place(spec, timeout, false).await
+    }
+
+    /// `touch`: also wait for a loading screen in front of it to go.
+    async fn find_place(&mut self, spec: &SelectorSpec, timeout: Duration, touch: bool) -> R<(Point, Option<Bounds>)> {
         let sel = self.resolve(spec)?;
         if let Some(p) = sel.point {
             let size = self.screen_size().await?;
             return Ok((p.to_pixels(size), None));
         }
         for attempt in 0..2 {
-            let found = self
-                .poll(timeout, |h| sel.find(h).and_then(|i| h.nodes.get(i).map(|e| (e.bounds, e.class.clone()))))
-                .await?;
-            let ((bounds, class), h) = match found {
+            let place = |h: &Hierarchy| {
+                let i = sel.find(h)?;
+                h.nodes.get(i).map(|e| (i, e.bounds, e.class.clone()))
+            };
+            let behind = |h: &Hierarchy, (i, bounds, class): &(usize, Bounds, String)| {
+                h.loading_over(*i, touch_point(*bounds, class)).is_some()
+            };
+            let wait = touch && !self.loading_stays;
+            let found = self.poll(timeout, |h| place(h).filter(|p| !wait || !behind(h, p))).await?;
+            let ((_, bounds, class), h) = match found {
                 Ok(ok) => ok,
-                Err(last) => return Err(self.not_found(&sel, &last, timeout)),
+                Err(last) => match place(&last) {
+                    // Not every sign is a screen of its own: a test that worked goes on working.
+                    Some(p) if wait => {
+                        self.loading_stays = true;
+                        self.log(format!(
+                            "a loading sign was still in front of {sel} after {}: touching it anyway, and not waiting for that sign again",
+                            format_duration(timeout)
+                        ));
+                        (p, last)
+                    }
+                    _ => return Err(self.not_found(&sel, &last, timeout)),
+                },
             };
             let screen = Bounds::new(0, 0, h.screen.width, h.screen.height);
             let visible = bounds.intersect(&screen);
@@ -656,6 +885,25 @@ impl Exec {
         Err(Outcome::Fail(format!("element {sel} stayed covered by the keyboard")))
     }
 
+    /// Another Orbit may be in the middle of something on this phone: its app is not emptied
+    /// under its hands.
+    fn may_clear(&self, app: &str) -> R<()> {
+        let Some(folder) = self.driver.in_use_folder() else { return Ok(()) };
+        let Some((using, process)) = in_use::by_others(&folder, self.driver.id()) else { return Ok(()) };
+        let does = match using {
+            in_use::Using::Testing => "is running a test on",
+            // An iPhone's helper is shared by every Orbit.
+            in_use::Using::Open if self.driver.platform() == Platform::Ios => {
+                self.log(format!("another Orbit (process {process}) shows this device; clearing the data of {app}"));
+                return Ok(());
+            }
+            in_use::Using::Open => "is connected to",
+        };
+        Err(Outcome::Fail(format!(
+            "the data of {app} was not cleared: another Orbit (process {process}) {does} this device. Wait for it or close it, then run again"
+        )))
+    }
+
     fn current_app(&self) -> R<String> {
         let platform = self.driver.platform();
         self.apps
@@ -685,6 +933,12 @@ impl Exec {
     }
 
     async fn exec_one(&mut self, step: &Step, path: &str, depth: usize) -> Outcome {
+        let outcome = self.exec_whole(step, path, depth).await;
+        self.begun.store(true, Ordering::SeqCst);
+        outcome
+    }
+
+    async fn exec_whole(&mut self, step: &Step, path: &str, depth: usize) -> Outcome {
         if self.cancel.is_cancelled() {
             return Outcome::Cancelled;
         }
@@ -701,7 +955,7 @@ impl Exec {
             });
         }
         let started = self.start.elapsed();
-        let t0 = Instant::now();
+        let t0 = StepClock { began: Instant::now(), looked: self.looking };
         self.events.send(RunEvent::StepStarted {
             job: self.job.id,
             device: self.device(),
@@ -741,11 +995,20 @@ impl Exec {
         let timeout = step.opts.timeout.unwrap_or(self.defaults.timeout);
         let mut outcome = Outcome::Pass;
         for attempt in 0..=retries {
+            self.touching = (path.to_string(), false);
             outcome = self.exec_kind(&step.kind, timeout, path, depth).await;
             if !matches!(outcome, Outcome::Fail(_)) || attempt == retries {
                 break;
             }
             self.log(format!("step {path} failed (attempt {}/{}), retrying", attempt + 1, retries + 1));
+        }
+
+        if !step.kind.holds_steps() {
+            match &outcome {
+                Outcome::Fail(_) | Outcome::Error(_) => self.show(path, Moment::Failure).await,
+                Outcome::Pass if step.kind.touches_device() && !self.touching.1 => self.show(path, Moment::End).await,
+                Outcome::Pass | Outcome::Cancelled => {}
+            }
         }
 
         if let Outcome::Fail(_) = &outcome
@@ -776,9 +1039,9 @@ impl Exec {
         o
     }
 
-    fn close(&mut self, idx: usize, t0: Instant, outcome: Outcome, _path: &str, _label: &str) -> Outcome {
+    fn close(&mut self, idx: usize, t0: StepClock, outcome: Outcome, _path: &str, _label: &str) -> Outcome {
         if let Some(r) = self.records.get_mut(idx) {
-            r.duration = t0.elapsed();
+            r.duration = t0.began.elapsed().saturating_sub(self.looking - t0.looked);
             r.status = outcome.status();
             if r.message.is_none() {
                 r.message = outcome.message();
@@ -808,10 +1071,19 @@ impl Exec {
         self.shots += 1;
         let dir = self.artifacts_dir();
         tokio::fs::create_dir_all(&dir).await.ok()?;
-        let path = dir.join(format!("{:02}-{}.png", self.shots, sanitize(name)));
+        let path = dir.join(format!("{:02}-{}.png", self.shots, self.file_name(name)));
         tokio::fs::write(&path, png).await.ok()?;
         self.add_artifact("screenshot", path.clone());
         Some(path)
+    }
+
+    async fn is_real_device(&mut self) -> R<bool> {
+        if let Some(real) = self.real_device {
+            return Ok(real);
+        }
+        let real = !self.guard(self.driver.device_info()).await?.is_emulator;
+        self.real_device = Some(real);
+        Ok(real)
     }
 
     async fn condition(&mut self, c: &Condition) -> R<bool> {
@@ -823,6 +1095,7 @@ impl Exec {
                 if matches!(c, Condition::Visible(_)) { found } else { !found }
             }
             Condition::Platform(p) => self.driver.platform() == *p,
+            Condition::RealDevice(want) => self.is_real_device().await? == *want,
             Condition::Env(pairs) => {
                 let mut all = true;
                 for (k, t) in pairs {
@@ -874,6 +1147,12 @@ impl Exec {
                 }
                 let opts =
                     LaunchOptions { clear_state: *clear, stop_first: *stop, permissions: *permissions, args: rendered };
+                if self.log_of.is_none() {
+                    self.follow_app_log(&app).await;
+                }
+                if *clear {
+                    self.may_clear(&app)?;
+                }
                 self.act(d.launch_app(&app, &opts)).await?;
                 self.keyboard_maybe_open = false;
             }
@@ -885,12 +1164,13 @@ impl Exec {
                 if matches!(kind, StepKind::Stop(_)) {
                     self.act(d.stop_app(&app)).await?;
                 } else {
+                    self.may_clear(&app)?;
                     self.act(d.clear_data(&app)).await?;
                 }
             }
             StepKind::Tap(spec) => {
                 let (p, b) = self.locate_to_touch(spec, timeout).await?;
-                self.touch(TouchKind::Tap, p, None, Duration::ZERO);
+                self.touch(TouchKind::Tap, p, None, Duration::ZERO).await;
                 self.act(d.tap(p)).await?;
                 if b.is_some() {
                     self.keyboard_maybe_open = true;
@@ -898,20 +1178,20 @@ impl Exec {
             }
             StepKind::DoubleTap(spec) => {
                 let (p, _) = self.locate_to_touch(spec, timeout).await?;
-                self.touch(TouchKind::DoubleTap, p, None, Duration::ZERO);
+                self.touch(TouchKind::DoubleTap, p, None, Duration::ZERO).await;
                 self.act(d.double_tap(p)).await?;
             }
             StepKind::LongPress { target, hold } => {
                 let (p, _) = self.locate_to_touch(target, timeout).await?;
-                self.touch(TouchKind::LongPress, p, None, *hold);
+                self.touch(TouchKind::LongPress, p, None, *hold).await;
                 self.act(d.long_press(p, *hold)).await?;
             }
             StepKind::Type { text, into, clear } => {
                 let text = self.render(text)?;
                 if let Some(spec) = into {
                     let sel = self.resolve(spec)?;
-                    let (p, _) = self.locate(spec, timeout).await?;
-                    self.touch(TouchKind::Tap, p, None, Duration::ZERO);
+                    let (p, _) = self.find_place(spec, timeout, true).await?;
+                    self.touch(TouchKind::Tap, p, None, Duration::ZERO).await;
                     self.act(d.tap(p)).await?;
                     if *clear {
                         let h = self.snapshot().await?;
@@ -986,7 +1266,7 @@ impl Exec {
                     (_, _, Some(dir)) => swipe_in(area, *dir),
                     _ => return Ok(Outcome::Fail("swipe needs a direction or from/to".into())),
                 };
-                self.touch(TouchKind::Swipe, a, Some(b), *duration);
+                self.touch(TouchKind::Swipe, a, Some(b), *duration).await;
                 self.act(d.swipe(a, b, *duration)).await?;
             }
             StepKind::ScrollUntil { target, direction, max } => {
@@ -1015,7 +1295,7 @@ impl Exec {
                     last_fp = Some(fp);
                     if i < *max {
                         let (a, b) = swipe_in(screen, swipe_dir);
-                        self.touch(TouchKind::Swipe, a, Some(b), Duration::from_millis(400));
+                        self.touch(TouchKind::Swipe, a, Some(b), Duration::from_millis(400)).await;
                         self.act(d.swipe(a, b, Duration::from_millis(400))).await?;
                     }
                 }
@@ -1116,6 +1396,8 @@ impl Exec {
                     },
                 };
                 for (i, v) in values.into_iter().enumerate() {
+                    remember(&mut self.secrets, as_, &v);
+                    self.share_secrets();
                     self.scope.vars.insert(as_.clone(), v);
                     let prefix = format!("{path}[{}]", i + 1);
                     let o = self.exec_steps(steps, &prefix, depth + 1).await;
@@ -1140,6 +1422,8 @@ impl Exec {
                     .collect();
                 for (k, t) in &pending {
                     let v = self.render(t)?;
+                    self.secrets.add(k, &v);
+                    self.share_secrets();
                     saved.push((k.clone(), self.scope.env.insert(k.clone(), v)));
                 }
                 if !sub.app.is_empty() {
@@ -1175,11 +1459,17 @@ impl Exec {
                         }
                         _ => Value::Str(self.render(t)?),
                     };
+                    remember(&mut self.secrets, k, &v);
+                    self.share_secrets();
                     self.scope.vars.insert(k.clone(), v);
                 }
             }
             StepKind::Script(src) => {
                 let printed = self.scope.run_script(src).map_err(|e| Outcome::Fail(e.to_string()))?;
+                for (k, v) in &self.scope.vars {
+                    remember(&mut self.secrets, k, v);
+                }
+                self.share_secrets();
                 for line in printed {
                     self.log(line);
                 }
@@ -1256,13 +1546,25 @@ impl Exec {
                     Some(dir) if rendered.is_relative() => dir.join(&rendered),
                     _ => rendered,
                 };
-                self.act(d.install_app(&full)).await?;
+                // Installing gives the app a new home, and what it writes comes from there.
+                let app = self.log_of.clone();
+                if app.is_some() {
+                    self.leave_app_log().await;
+                }
+                let installed = self.act(d.install_app(&full)).await;
+                if let Some(app) = app {
+                    self.follow_app_log(&app).await;
+                }
+                installed?;
             }
             StepKind::Uninstall(app) => {
                 let app = match app {
                     Some(t) => self.render(t)?,
                     None => self.current_app()?,
                 };
+                if self.log_of.as_ref() == Some(&app) {
+                    self.leave_app_log().await;
+                }
                 self.act(d.uninstall_app(&app)).await?;
             }
         }
@@ -1398,6 +1700,21 @@ pub fn describe_selector(s: &SelectorSpec) -> String {
     parts.join(" ")
 }
 
+/// Whether the test begins by ending a copy of the app that is open from before.
+fn starts_the_app(flow: &orbit_flow::Flow, start_at: usize) -> bool {
+    let setup = flow.setup.first().filter(|_| start_at == 0);
+    let first = setup.or_else(|| flow.steps.get(start_at));
+    first.is_some_and(|s| {
+        matches!(
+            s.kind,
+            StepKind::Launch { stop: true, .. }
+                | StepKind::Launch { clear: true, .. }
+                | StepKind::Stop(_)
+                | StepKind::ClearData(_)
+        )
+    })
+}
+
 /// A short human description of a step, used when it has no `label`.
 pub fn describe(kind: &StepKind) -> String {
     match kind {
@@ -1464,6 +1781,14 @@ fn touch_point(b: Bounds, class: &str) -> Point {
         Point::new(b.right - b.height(), b.top + b.height() / 2)
     } else {
         b.center()
+    }
+}
+
+/// Keep a value out of the reports when `name` is a secret's name; of a list, each part.
+fn remember(secrets: &mut Secrets, name: &str, value: &Value) {
+    match value {
+        Value::List(parts) => parts.iter().for_each(|p| remember(secrets, name, p)),
+        v => secrets.add(name, &v.to_string()),
     }
 }
 

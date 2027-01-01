@@ -98,12 +98,6 @@ impl Studio {
             .gap_2()
             .child(section_title("PERFORMANCE"))
             .child(div().flex_1().min_w_0().truncate().text_xs().font_family(mono()).text_color(c(FAINT)).child(app))
-            .children(
-                self.perf
-                    .error
-                    .clone()
-                    .map(|e| div().max_w(px(260.)).truncate().text_xs().text_color(c(WARN)).child(e)),
-            )
             .child(
                 icon_button(
                     "perf-close",
@@ -116,27 +110,34 @@ impl Studio {
             );
         // One row of four; two rows only when the device panel is very narrow.
         let per_row = if width >= 640. { 4 } else { 2 };
-        let tiles = Measure::ALL.map(|m| self.perf_tile(m));
+        // A name and its number need 130 px to stand on one line.
+        let narrow = width < 340.;
+        let problem = self.perf.error.clone().map(|e| div().text_xs().text_color(c(WARN)).child(e));
+        let tiles = Measure::ALL.map(|m| self.perf_tile(m, narrow));
         let mut grid = div().flex().flex_col().gap_1p5();
         let mut tiles = tiles.into_iter();
         for _ in 0..(4 / per_row) {
             grid = grid.child(div().flex().gap_1p5().children(tiles.by_ref().take(per_row)));
         }
         let findings = self.perf.findings.as_ref().map(|f| {
-            div().flex().flex_col().gap_1().pt_1().child(section_title("LAST RUN")).children(f.lines().take(8).map(
-                |l| {
+            div().flex().flex_col().gap_1().pt_1().child(section_title("LAST RUN")).children(
+                f.lines().take(8).enumerate().map(|(i, l)| {
                     let leak = l.contains("possible leak");
                     div()
                         .text_xs()
                         .font_family(mono())
                         .truncate()
+                        .id(("finding", i))
+                        .tooltip(crate::theme::tip_text(l.trim().to_string().into()))
                         .text_color(c(if leak { WARN } else { MUTED }))
                         .child(SharedString::from(l.trim().to_string()))
-                },
-            ))
+                }),
+            )
         });
         div()
             .id("perf-strip")
+            .relative()
+            .child(self.room("perf"))
             .flex()
             .flex_col()
             .gap_1p5()
@@ -149,12 +150,21 @@ impl Studio {
             .border_color(c(LINE))
             .bg(c(CARD))
             .flex_none()
+            // The device keeps its part of a short window; the rest is a scroll away.
+            .max_h(gpui::relative(0.55))
             .child(header)
-            .child(grid)
-            .children(findings)
+            .child(
+                div()
+                    .id("perf-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(div().flex().flex_col().gap_1p5().children(problem).child(grid).children(findings)),
+            )
     }
 
-    fn perf_tile(&self, m: Measure) -> impl IntoElement {
+    /// `narrow`: the number under the name, beside its line.
+    fn perf_tile(&self, m: Measure, narrow: bool) -> impl IntoElement {
         let (value, under) = self.perf.now(m);
         let series = self.perf.series(m);
         let growing = m == Measure::Memory && self.perf.growing();
@@ -211,6 +221,13 @@ impl Studio {
         .h(px(18.));
         // Compact: name and value on one line, the last minute under it, the detail on hover.
         let warn = growing;
+        let number = div()
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .font_family(mono())
+            .text_color(c(if value == "—" { FAINT } else { TEXT }))
+            .child(value);
+        let (beside, below) = if narrow { (None, Some(number)) } else { (Some(number), None) };
         div()
             .id(m.title())
             .flex_1()
@@ -242,16 +259,19 @@ impl Studio {
                         )
                         .text_color(c(color)),
                     )
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(MUTED)).child(m.title()))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_family(mono())
-                            .text_color(c(if value == "—" { FAINT } else { TEXT }))
-                            .child(value),
-                    ),
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c(MUTED))
+                            .child(self.part_of("perf", m.title()))
+                            .child(m.title()),
+                    )
+                    .children(beside),
             )
-            .child(line)
+            .child(div().flex().items_center().gap_1p5().children(below).child(div().flex_1().min_w_0().child(line)))
     }
 }

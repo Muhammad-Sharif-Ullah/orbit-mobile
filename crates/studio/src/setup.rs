@@ -279,9 +279,25 @@ pub async fn open_device_settings(udid: &str) -> Result<(), String> {
     orbit_ios::open_settings(udid).await.map_err(|e| e.to_string())
 }
 
+/// Whether this error of a device says that it is no longer connected.
+pub fn gone(error: &str) -> bool {
+    error.starts_with("device ") && error.contains(" disconnected: ")
+}
+
 /// A guide for errors with a known fix outside the setup checklist; `None` for the rest (they
 /// are shown as they are).
 pub fn guide(error: &str) -> Option<SetupGuide> {
+    if gone(error) {
+        return Some(SetupGuide {
+            title: "This device is not connected".into(),
+            steps: vec![
+                "A phone or tablet: check its cable and unlock it. On Android, USB debugging must be on.".into(),
+                "A simulator or emulator: start it again on the Devices page.".into(),
+                "Orbit looks for it again every few seconds. Retry looks now.".into(),
+            ],
+            detail: error.to_string(),
+        });
+    }
     error.to_lowercase().contains("another tool").then(|| SetupGuide {
         title: "Another tool is using this device".into(),
         steps: vec![
@@ -334,6 +350,20 @@ mod tests {
         assert!(guide(BUSY).is_some_and(|g| g.detail == BUSY));
         assert_eq!(guide("element not found"), None);
         assert_eq!(guide(orbit_ios::NOT_TRUSTED), None, "the checklist shows this");
+    }
+
+    #[test]
+    fn a_device_that_left_gets_steps_and_not_a_bare_error() {
+        let left = orbit_driver::DriverError::Disconnected {
+            device: orbit_core::DeviceId::new("serial-1"),
+            detail: "adb no longer lists it".into(),
+        }
+        .to_string();
+        assert!(gone(&left), "{left}");
+        let g = guide(&left).unwrap();
+        assert_eq!(g.title, "This device is not connected");
+        assert_eq!(g.detail, left);
+        assert!(!gone(BUSY) && !gone("element \"disconnected\" not found"));
     }
 
     #[test]

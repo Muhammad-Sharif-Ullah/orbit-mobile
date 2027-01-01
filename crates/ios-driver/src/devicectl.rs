@@ -194,6 +194,14 @@ pub async fn apps(udid: &str, bundle: Option<&str>, all: bool) -> Result<Vec<Str
         .collect())
 }
 
+/// The version of one app, `None` when the device does not say.
+pub async fn app_version(udid: &str, bundle: &str) -> Result<Option<String>, SimError> {
+    let args = ["device", "info", "apps", "--device", udid, "--bundle-id", bundle, "--include-all-apps"];
+    let v = json(&args).await?;
+    let version = v.pointer("/apps/0/version").and_then(Value::as_str);
+    Ok(version.filter(|v| !v.is_empty()).map(str::to_string))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

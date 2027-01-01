@@ -22,6 +22,7 @@ A flow is one YAML file. Editors get autocompletion from `schema/flow.v1.json`
 | `env` | map | `{}` | Default variables; `--env K=V` overrides them. |
 | `data` | CSV path or list of maps | none | Run once per row; columns are `${row.NAME}`. |
 | `needs` | list | `[]` | Resource locks: flows sharing a name never run at the same time. |
+| `run_on` | device names or a map | none | The devices this test runs on, see [below](#the-devices-a-test-runs-on). |
 | `timeout` | duration | `10m` | Whole-flow limit. |
 | `defaults` | `{ timeout, retries }` | `10s`, `0` | Per-step defaults. |
 | `setup` / `steps` / `teardown` | step lists | | `teardown` always runs, even after a failure or cancel. |
@@ -72,6 +73,19 @@ Each list item is a step. A few steps can be written bare (`- launch`); the rest
 | `install` | a file, or `{ android: <.apk>, ios: <.app or .ipa> }`, relative to this file | `- install: { android: build/app.apk, ios: build/App.app }` |
 | `uninstall` | none (the flow's app) or an app id | `- uninstall` |
 
+**Starting from a clean app.** `launch: { clear: true }` deletes the app's data before it starts,
+and the app asks for its permissions again. Add `permissions: grant` or `permissions: deny` to
+answer them beforehand. `clear_data` only deletes the data. Notes:
+
+- iOS simulators: notifications are not among the permissions that can be reset, granted or denied.
+- Real iPhones: an app's data cannot be deleted; install the app again.
+- Nothing is deleted while another Orbit runs a test on the device (on Android: while it is
+  connected to it). The step fails and says which process it is.
+
+**Loading screens.** A touch waits, within the step's `timeout`, while a loading sign (a turning
+ring, `Loading`, `Please wait`) is in front of the element. If the sign stays, the step touches
+the element anyway and says so in the log.
+
 ### Device controls
 
 The last six steps work on Android 12 and later (emulator and phone) and on iOS simulators and
@@ -89,6 +103,48 @@ app's offline screen with a server that does not answer.
     - fail: "login screen missing"
 ```
 
+## The devices a test runs on
+
+A test can name its devices. It then runs on **each** of them:
+
+```yaml
+run_on: [iPhone 18 Pro, Pixel_9a]
+```
+
+The long form also says how. Every key may be left out:
+
+```yaml
+run_on:
+  devices: [iPhone 18 Pro, Pixel_9a]
+  order: one-by-one    # together (default): all at once; one-by-one: one after the other
+  start: hidden        # start devices that are off: hidden = no window, window = with one
+  stop_after: true     # turn off the devices that were started for the run (default false)
+```
+
+- A name is a simulator's name or UDID, an emulator's AVD name, or a phone's serial. Upper and
+  lower case, spaces and `_` make no difference. `orbit devices --all` lists them.
+- A device that is already on is used as it is and stays on.
+- Without `start`, a named device that is off is an error on the command line. The desktop app
+  starts it without a window, unless something else is chosen on its Devices page.
+- Who decides, key by key: the command line, a `--devices` file, this block, then the choice made
+  in the desktop app. `-d` replaces only the devices.
+- Several tests started together share one set of devices. If two of them have different `run_on`
+  blocks, Orbit asks you to run them separately or to pass `-d`.
+- In a flow that another flow runs (`run:`), the block is ignored. With `--mock` only `order` counts.
+- `one-by-one` needs the least memory: with `stop_after` only one device is on at a time.
+
+The same choices on the command line: `-d`, `--order`, `--start`, `--stop-after`, `--same-test`.
+Or in a file of their own, for `orbit run flows/ --devices devices.yaml`:
+
+```yaml
+version: 1
+devices: [iPhone 18 Pro, Pixel_9a]
+same_test: true      # every test on every device; default false: they are shared out
+order: together
+start: hidden
+stop_after: true
+```
+
 ## The pointer on the live preview
 
 While a flow runs in the desktop app, its taps, long presses and swipes are drawn over the live
@@ -103,8 +159,18 @@ It changes only what the desktop app draws. The device gets the same touches eit
 ## Conditions
 
 A string means "this text or description is visible". A mapping may combine these
-(all must hold): `visible`, `not_visible`, `platform: android|ios`, `env: { K: V }`,
-`expr: "<expression>"`, `all: [...]`, `any: [...]`, `not: <condition>`.
+(all must hold): `visible`, `not_visible`, `platform: android|ios`, `device: real|virtual`,
+`env: { K: V }`, `expr: "<expression>"`, `all: [...]`, `any: [...]`, `not: <condition>`.
+
+`device` tells a phone or tablet in your hand (`real`) from an emulator or simulator (`virtual`):
+
+```yaml
+- run: subflows/camera.yaml
+  when: { device: real }
+- if: { platform: ios, device: real }   # a real iPhone cannot clear an app's data
+  then: [ launch ]
+  else: [ { launch: { clear: true } } ]
+```
 
 Conditions look at the screen **once**, after it has settled; they do not wait for an element
 to appear. That keeps `if`/`when` fast in the common case where the element is absent. If the

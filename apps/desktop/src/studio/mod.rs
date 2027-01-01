@@ -35,6 +35,8 @@ use orbit_studio::lines::Picked;
 use orbit_studio::mark::TapMark;
 use orbit_studio::panels::{Panels, Split};
 use orbit_studio::pointer::Pointer;
+use orbit_studio::power::{News, Note, PowerError};
+use orbit_studio::session::{Answer, Scans};
 use orbit_studio::timing::StepTimes;
 use orbit_studio::waiting::{Activity, Input, Next, Waiting};
 use orbit_studio::{DeviceSources, Gesture, RunView, Snapshot};
@@ -45,6 +47,8 @@ use crate::theme::{CONTENT, LINE, TEXT, WINDOW, c};
 
 mod about;
 mod appearance;
+mod beside_view;
+mod devices_page;
 mod editor;
 mod explorer;
 mod layout;
@@ -54,6 +58,11 @@ mod pages;
 mod panel;
 mod perf_panel;
 mod preview;
+mod results_lanes;
+mod results_list;
+mod results_page;
+mod results_screen;
+mod results_tabs;
 mod screen_tree;
 pub mod settings;
 mod setup_view;
@@ -84,6 +93,8 @@ pub enum Page {
     /// The open flow and the device.
     Explorer,
     Devices,
+    /// The saved runs.
+    Results,
     Settings,
 }
 
@@ -152,18 +163,49 @@ pub struct Options {
     pub sources: DeviceSources,
     pub support: orbit_studio::look::Support,
     pub selftest: bool,
+    /// The checks of the self-test to run; empty: all.
+    pub only: Vec<String>,
     /// Self-test on the first Android device instead of a simulated phone (Settings app only).
     pub selftest_android: bool,
     /// Self-test on a named iOS simulator (Settings app only).
     pub selftest_ios: bool,
+    /// Start and turn off the simulator given with `--device`.
+    pub selftest_power: bool,
     /// Save pictures of the windows here during the self-test.
     #[cfg(feature = "pictures")]
     pub pictures: Option<PathBuf>,
+    /// Show the saved runs of this project for those pictures.
+    #[cfg(feature = "pictures")]
+    pub pictures_of: Option<PathBuf>,
+    /// Devices that can be turned on and off (self-test).
+    pub power: Option<Arc<crate::pretend::Pretend>>,
+}
+
+/// Where a run runs.
+enum Where {
+    Selected,
+    /// Every device that is ready.
+    All {
+        split: bool,
+    },
+    /// The devices the test names, or the ticked ones.
+    Named(orbit_studio::power::Choice),
+}
+
+/// Which device the editor and the screen follow during a run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    /// The selected one.
+    Stay,
+    /// The first one that starts: the selected one is not used.
+    First,
+    /// Each one when its turn comes.
+    Each,
 }
 
 pub struct Studio {
     pub rt: Arc<Runtime>,
-    options: Options,
+    pub options: Options,
     look: orbit_studio::look::Look,
     /// What the system can show behind the windows.
     support: orbit_studio::look::Support,
@@ -199,6 +241,7 @@ pub struct Studio {
     scrolling: bool,
     /// Clicks, keys and steps the user made that are not handled yet.
     waiting: Waiting,
+    scans: Scans,
     /// Steps started by a click, a key or Run Step that have not finished.
     steps_running: u32,
     /// A wheel or trackpad scroll over the phone being gathered into one swipe: where it
@@ -256,12 +299,20 @@ pub struct Studio {
     film_busy: bool,
     /// Film every run (the Run menu).
     film_runs: bool,
+    /// Keep the log of each run of this project.
+    save_logs: bool,
     /// The device is shown in a window of its own, which may stay on top.
     own_window: Option<gpui::AnyWindowHandle>,
     own_opening: bool,
     pinned: bool,
     /// All devices next to each other, and what a run there does.
     side: side_by_side::Side,
+    last_run: beside_view::LastRun,
+    /// The devices of this computer, on or off, and the ones chosen for the next run.
+    fleet: devices_page::Fleet,
+    results: results_page::Results,
+    /// What the open flow says about its devices.
+    doc_run_on: orbit_flow::RunOn,
     /// Where a running flow last touched each device, and that device's screen.
     pointers: std::collections::HashMap<orbit_core::DeviceId, (Pointer, Option<orbit_core::Size>)>,
     /// The device whose screen was read last, and its size.
@@ -280,6 +331,8 @@ pub struct Studio {
     follow_output: Cell<bool>,
     /// The person scrolled the panel since it was drawn.
     panel_scrolled: Cell<bool>,
+    /// The tab the panel showed when it was last drawn: another one starts at its top.
+    panel_shown: Cell<BottomTab>,
     drag: Option<layout::Drag>,
     menu: Option<(menu::Menu, GPoint<Pixels>)>,
     /// The project tree, the folders folded away, and an item being renamed.
@@ -299,8 +352,19 @@ pub struct Studio {
     /// Where the title bar's last part ends.
     bar_end: std::rc::Rc<Cell<gpui::Pixels>>,
     path_w: std::rc::Rc<Cell<gpui::Pixels>>,
+    /// How high the bottom panel is now: less than chosen in a short window.
+    bottom_h: Cell<f32>,
+    /// How wide the bottom panel was drawn.
+    panel_w: std::rc::Rc<Cell<gpui::Pixels>>,
+    /// How high the row of screens was last drawn; zero before that.
+    tiles_h: std::rc::Rc<Cell<gpui::Pixels>>,
+    tabs_scroll: gpui::ScrollHandle,
+    /// The open file and the width of the tabs when its tab was last brought into view.
+    tab_seen: std::cell::RefCell<(Option<PathBuf>, gpui::Pixels)>,
     /// The window is narrow, and whether the sidebar was folded for that.
     narrow: (bool, bool),
+    /// The Inspector does not fit beside the code and the device, and whether it was folded for that.
+    tight: (bool, bool),
     /// The pointer is over the project's name, which shows its tools.
     over_project: bool,
     text_x: Cell<f32>,
@@ -325,6 +389,10 @@ pub struct Studio {
     press: Option<(Point, Instant)>,
     pub doc: FlowDoc,
     untitled: bool,
+    /// The open files as last written for the next start.
+    kept_open: orbit_studio::files::OpenFiles,
+    /// Nothing was open in this project before: show its first flow once its files are read.
+    open_first: bool,
     /// Flows under an `examples` folder that recording may change: copies made for recording,
     /// and flows that were empty when recording began.
     own_flows: std::collections::HashSet<PathBuf>,
@@ -408,6 +476,7 @@ impl Studio {
         Self::follow_system(window, cx);
         let look = if options.selftest { Default::default() } else { appearance::load() };
         let panels = if options.selftest { Panels::default() } else { layout::load() };
+        let fleet = devices_page::Fleet::new(&options, &root);
         let mut s = Self {
             rt,
             look,
@@ -432,6 +501,7 @@ impl Studio {
             scroller: Default::default(),
             scrolling: false,
             waiting: Waiting::default(),
+            scans: Scans::default(),
             steps_running: 0,
             wheel: None,
             wheel_gen: 0,
@@ -469,10 +539,15 @@ impl Studio {
             filming: None,
             film_busy: false,
             film_runs: false,
+            save_logs: true,
             own_window: None,
             own_opening: false,
             pinned: false,
             side: side_by_side::Side::default(),
+            last_run: Default::default(),
+            fleet,
+            results: results_page::Results::default(),
+            doc_run_on: Default::default(),
             pointers: std::collections::HashMap::new(),
             last_screen: None,
             touches: 0,
@@ -487,6 +562,7 @@ impl Studio {
             panel_scroll: gpui::ScrollHandle::new(),
             follow_output: Cell::new(true),
             panel_scrolled: Cell::new(false),
+            panel_shown: Cell::new(BottomTab::Output),
             drag: None,
             menu: None,
             tree: Vec::new(),
@@ -502,7 +578,13 @@ impl Studio {
             char_w: Cell::new(0.),
             bar_end: std::rc::Rc::default(),
             path_w: std::rc::Rc::default(),
+            bottom_h: Cell::new(panels.bottom),
+            panel_w: std::rc::Rc::default(),
+            tiles_h: std::rc::Rc::default(),
+            tabs_scroll: gpui::ScrollHandle::new(),
+            tab_seen: Default::default(),
             narrow: (false, false),
+            tight: (false, false),
             over_project: false,
             text_x: Cell::new(0.),
             selecting: false,
@@ -523,6 +605,8 @@ impl Studio {
             press: None,
             doc,
             untitled,
+            kept_open: Default::default(),
+            open_first: false,
             own_flows: std::collections::HashSet::new(),
             dirty: false,
             step_status: vec![None; steps],
@@ -549,11 +633,23 @@ impl Studio {
         if !s.untitled {
             s.tabs.push(s.doc.path().to_path_buf());
         }
+        if s.options.flow.is_none() {
+            s.reopen_files(cx);
+        }
         // Not only when it is drawn: a covered window is not, and the next message would replace
         // this one unseen.
-        cx.observe_self(|s, _| s.log_status()).detach();
+        cx.observe_self(|s, _| {
+            s.log_status();
+            s.keep_open_files();
+        })
+        .detach();
         s.show_look(cx);
         s.rescan(cx);
+        s.save_logs = !s.keeps_files() || orbit_studio::runs::saves(&s.root);
+        s.side.split = s.fleet.splits();
+        if !s.fleet.choice.devices.is_empty() {
+            s.look_at_devices(cx);
+        }
         s.scan_files(cx);
         s.load_env(cx);
         s.start_live_loop(cx);
@@ -564,6 +660,7 @@ impl Studio {
         // GPUI gives quit handlers 200 ms: enough to ask each helper to finish (one local HTTP
         // request); anything slower is still killed with the process (kill_on_drop).
         cx.on_app_quit(|s, _| {
+            s.empty_the_bin();
             let closing = s.close_devices();
             async move {
                 let _ = closing.await;
@@ -576,15 +673,29 @@ impl Studio {
     // ---------------------------------------------------------------- devices and screen
 
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        let round = self.scans.begin();
         let sources = self.options.sources.clone();
-        let task = self.rt.spawn(async move { orbit_studio::session::list(&sources).await });
+        let pretend = self.options.power.clone();
+        let task = self.rt.spawn(async move {
+            let (mut devices, problem) = orbit_studio::session::list(&sources).await;
+            devices.extend(pretend.iter().flat_map(|p| p.slots()));
+            (devices, problem)
+        });
         self.busy += 1;
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = s.busy.saturating_sub(1);
+                let answer = s.scans.answer(round);
                 match result {
+                    // Something came on or was turned off since: this list would undo that.
+                    _ if answer == Answer::Again => {
+                        s.rescan(cx);
+                        return;
+                    }
+                    _ if answer == Answer::Drop => {}
                     Ok((mut devices, problem)) => {
+                        s.scans.without_leaving(&mut devices);
                         // Keep the connection to a device that is still there: a fresh one
                         // would start a second helper next to the first (a real iPad then
                         // has two fighting over it, and neither shows the screen).
@@ -623,6 +734,9 @@ impl Studio {
                     }
                     Err(e) => s.status = format!("device scan failed: {e}"),
                 }
+                if s.page == Page::Devices {
+                    s.look_at_devices(cx);
+                }
                 cx.notify();
             });
         })
@@ -635,10 +749,24 @@ impl Studio {
 
     pub fn select_device(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.selected != Some(i) {
+            // A finger still down is lifted from the device it is on.
+            if std::mem::take(&mut self.finger_down) {
+                self.touch([(FingerPhase::Up, 0.5, 0.5)]);
+            }
+            self.press = None;
+            // Beside each other, every device keeps the picture it has.
+            let old = self.device().map(|d| d.info.id.clone());
+            let kept = if self.side.open { self.image.take() } else { None };
             self.selected = Some(i);
             self.waiting.clear();
             self.snapshot = None;
             self.drop_image(cx);
+            self.image = self.device().map(|d| d.info.id.clone()).and_then(|id| self.side.pictures.remove(&id));
+            if let (Some(id), Some(picture)) = (old, kept)
+                && let Some((older, _)) = self.side.pictures.insert(id, picture)
+            {
+                cx.drop_image(older, None);
+            }
             self.hover = None;
             self.picked = None;
             self.picked_key = None;
@@ -824,7 +952,7 @@ impl Studio {
 
     /// Pictures as fast as the device gives them: one request at a time, back to back (an iOS
     /// simulator's request waits for the next picture, up to 60 a second; others answer at once, so those
-    /// are spaced to at most 30 a second, and 4 a second while a run uses the device). The
+    /// are spaced, see `session::picture_gap`). The
     /// tree is read every 5 s even when the picture did not change.
     fn start_live_loop(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -858,15 +986,13 @@ impl Studio {
                             let streamed = matches!(frame.format, orbit_driver::FrameFormat::Bgra { .. });
                             s.setup.screen_read(&id, None);
                             s.take_frame(frame, hash, cx);
-                            match (streamed, running) {
-                                // It waits for the next change by itself, and does not disturb a run.
-                                (true, _) => Duration::ZERO,
-                                (_, true) => Duration::from_millis(250),
-                                // Each picture costs the device work: few while nothing moves.
-                                _ if s.touching() => Duration::ZERO,
-                                _ if s.frame_changed_at.elapsed() < Duration::from_secs(2) => Duration::from_millis(33),
-                                _ => Duration::from_millis(120),
-                            }
+                            orbit_studio::session::picture_gap(orbit_studio::session::PictureUse {
+                                streamed,
+                                running,
+                                apart: s.device().is_some_and(|d| d.driver.pictures_apart()),
+                                touching: s.touching(),
+                                since_change: s.frame_changed_at.elapsed(),
+                            })
                         }
                         Ok(Err(e)) => {
                             s.setup.screen_read(&id, Some(&e));
@@ -2004,8 +2130,7 @@ impl Studio {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let _ = this.update(cx, |s, cx| {
-                    s.doc = FlowDoc::new(s.doc.text(), path);
-                    s.untitled = false;
+                    s.set_untitled_path(path);
                     s.save(cx);
                     s.scan_files(cx);
                 });
@@ -2025,22 +2150,45 @@ impl Studio {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |s, cx| {
-                    if let Some(dir) = path.parent().filter(|d| !d.starts_with(&s.root)) {
-                        s.root = dir.to_path_buf();
-                        s.scan_files(cx);
-                    }
-                    s.open_path(path, cx);
-                });
+                let _ = this.update(cx, |s, cx| s.open_file(path, cx));
             }
         })
         .detach();
     }
 
+    /// Open a file from anywhere. Outside the project, its folder becomes the project.
+    pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(dir) = path.parent().filter(|d| !d.starts_with(&self.root)) {
+            // The run belongs to this project: its files, devices and saved log.
+            if self.run_cancel.is_some() {
+                self.status = "a run is going on: stop it first".into();
+                cx.notify();
+                return;
+            }
+            self.set_root(dir.to_path_buf());
+            self.scan_files(cx);
+        }
+        self.open_path(path, cx);
+    }
+
+    /// Work in another folder, with the devices chosen for it.
+    fn set_root(&mut self, dir: PathBuf) {
+        self.root = dir;
+        self.fleet.choice =
+            if self.keeps_files() { orbit_studio::files::run_choice(&self.root) } else { Default::default() };
+        self.leave_results();
+        self.last_run = Default::default();
+        self.save_logs = !self.keeps_files() || orbit_studio::runs::saves(&self.root);
+        self.side.split = self.fleet.splits();
+        self.side.chosen.retain(|p| p.starts_with(&self.root));
+        self.read_side();
+        self.remember_root();
+    }
+
     /// Show `path` in the editor (unsaved changes to the current flow are saved first).
     pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.page = Page::Explorer;
-        if path == self.doc.path() {
+        if path == self.doc.path() && !self.untitled {
             return;
         }
         if self.dirty && !self.untitled {
@@ -2118,6 +2266,15 @@ impl Studio {
                         s.collapsed = dirs.map(|e| e.path.clone()).collect();
                     }
                     s.tree = tree;
+                    if std::mem::take(&mut s.open_first)
+                        && s.untitled
+                        && !s.dirty
+                        && let Some(first) = orbit_studio::files::first_flow(&s.files).cloned()
+                    {
+                        let page = s.page;
+                        s.open_path(first, cx);
+                        s.page = page;
+                    }
                     cx.notify();
                 });
             }
@@ -2133,18 +2290,88 @@ impl Studio {
         if self.dirty && !self.untitled {
             self.save(cx);
         }
-        if let Err(e) = orbit_studio::files::remember_project(&dir) {
-            self.status = format!("could not remember the project: {e}");
-        }
-        self.recent = orbit_studio::files::recent_projects();
-        self.root = dir;
+        self.status = format!("project {}", dir.display());
+        self.set_root(dir);
         self.collapsed.clear();
         self.tree.clear();
         self.tabs.retain(|p| p.starts_with(&self.root));
         self.page = Page::Explorer;
-        self.status = format!("project {}", self.root.display());
+        if self.untitled || !self.doc.path().starts_with(&self.root) {
+            self.reopen_files(cx);
+        }
         self.scan_files(cx);
         cx.notify();
+    }
+
+    /// The project to start in next time.
+    fn remember_root(&mut self) {
+        if self.options.selftest {
+            return;
+        }
+        if let Err(e) = orbit_studio::files::remember_project(&self.root) {
+            self.status = format!("could not remember the project: {e}");
+        }
+        self.recent = orbit_studio::files::recent_projects();
+    }
+
+    /// Keep the log of each run of this project, or only that of the last one.
+    pub fn set_save_logs(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save_logs = on;
+        if self.keeps_files()
+            && let Err(e) = orbit_studio::runs::remember_saves(&self.root, on)
+        {
+            self.status = format!("could not remember the choice: {e}");
+        }
+        cx.notify();
+    }
+
+    pub fn saves_logs(&self) -> bool {
+        self.save_logs
+    }
+
+    pub fn film_every_run(&mut self, on: bool) {
+        self.film_runs = on;
+    }
+
+    /// Whether this window works on someone's own project, not on a test's simulated phone.
+    fn keeps_files(&self) -> bool {
+        !self.options.selftest && self.options.sources.mocks.is_empty()
+    }
+
+    /// Open what was open in this project last time.
+    fn reopen_files(&mut self, cx: &mut Context<Self>) {
+        // An unsaved recording stays on screen.
+        if !self.keeps_files() || (self.untitled && self.dirty) {
+            return;
+        }
+        let open = orbit_studio::files::OpenFiles::load(&self.root);
+        self.kept_open = open.clone();
+        self.tabs = open.tabs;
+        match open.active {
+            Some(path) => self.open_path(path, cx),
+            None => {
+                if !self.untitled {
+                    self.new_untitled(cx);
+                }
+                self.open_first = true;
+            }
+        }
+    }
+
+    /// Write down the open files when they changed.
+    fn keep_open_files(&mut self) {
+        if !self.keeps_files() {
+            return;
+        }
+        let active = (!self.untitled).then(|| self.doc.path());
+        if self.kept_open.tabs == self.tabs && self.kept_open.active.as_deref() == active {
+            return;
+        }
+        self.kept_open =
+            orbit_studio::files::OpenFiles { tabs: self.tabs.clone(), active: active.map(Path::to_path_buf) };
+        if let Err(e) = self.kept_open.save(&self.root) {
+            self.status = format!("could not remember the open files: {e}");
+        }
     }
 
     /// Pick a project folder.
@@ -2234,37 +2461,50 @@ impl Studio {
 
     // ---------------------------------------------------------------- runs
 
-    /// Run the saved flow on the selected device, or on every online device.
+    /// Run the saved flow where it says, else on the ticked devices, else on the selected one.
+    /// `all`: on every online device instead.
     pub fn run_flow(&mut self, all: bool, cx: &mut Context<Self>) {
         if self.side.open {
-            self.run_side(cx);
+            self.run_side_on(all, cx);
             return;
         }
         let path = self.doc.path().to_path_buf();
         if all && self.devices.iter().filter(|d| d.info.status.is_online()).count() > 1 {
             self.side.split = false;
             self.side.chosen.clear();
-            self.show_side_by_side(true, cx);
+            self.show_side_of_run(true, cx);
         }
-        self.start_run(vec![path], all, Strategy::Replicate, 0, cx);
+        let on = if all {
+            Ok(Where::All { split: false })
+        } else {
+            self.run_where(std::slice::from_ref(&path), Where::Selected)
+        };
+        self.start_run_on(vec![path], on, cx);
+    }
+
+    /// Run the open flow on the selected device, whatever the flow or the ticks say.
+    pub fn run_selected(&mut self, cx: &mut Context<Self>) {
+        self.start_run(vec![self.doc.path().to_path_buf()], Where::Selected, 0, cx);
+    }
+
+    fn start_run_on(&mut self, paths: Vec<PathBuf>, on: Result<Where, PowerError>, cx: &mut Context<Self>) {
+        match on {
+            Ok(on) => self.start_run(paths, on, 0, cx),
+            Err(e) => {
+                self.status = format!("could not run: {}", orbit_studio::power::problem(&e));
+                cx.notify();
+            }
+        }
     }
 
     /// Run the open flow from step `i` on, on the screen as it is: after a fix, without
     /// starting over.
     pub fn run_from(&mut self, i: usize, cx: &mut Context<Self>) {
         let path = self.doc.path().to_path_buf();
-        self.start_run(vec![path], false, Strategy::Replicate, i, cx);
+        self.start_run(vec![path], Where::Selected, i, cx);
     }
 
-    /// Run `paths` on the selected device, or on every online one.
-    fn start_run(
-        &mut self,
-        paths: Vec<PathBuf>,
-        all: bool,
-        strategy: Strategy,
-        start_at: usize,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_run(&mut self, paths: Vec<PathBuf>, on: Where, start_at: usize, cx: &mut Context<Self>) {
         if self.run_cancel.is_some() || paths.is_empty() {
             return;
         }
@@ -2286,8 +2526,14 @@ impl Studio {
                 return;
             }
         }
-        let slots: Vec<DeviceSlot> = if all {
-            self.devices.iter().filter(|d| d.info.status.is_online()).cloned().collect()
+        if let (Where::Named(_), Some(name)) = (&on, self.fleet.busy_with()) {
+            self.status = format!("could not run: {name} is being started or turned off; run again when it is done");
+            cx.notify();
+            return;
+        }
+        let online = self.devices.iter().filter(|d| d.info.status.is_online()).cloned();
+        let slots: Vec<DeviceSlot> = if !matches!(on, Where::Selected) {
+            online.collect()
         } else {
             if let Some(d) = self.device().filter(|d| !d.info.status.is_online()) {
                 self.status = format!("{} is not ready: finish the steps shown in place of its screen", d.info.name);
@@ -2296,10 +2542,27 @@ impl Studio {
             }
             self.device().cloned().into_iter().collect()
         };
-        if slots.is_empty() {
+        if slots.is_empty() && !matches!(on, Where::Named(_)) {
             self.status = "no device to run on".into();
+            cx.notify();
             return;
         }
+        // The editor follows a run of the open flow only.
+        let follow = uses_open && paths.len() == 1;
+        self.begin_last_run(follow && start_at == 0);
+        let mut turns = Turns::Stay;
+        if let Where::Named(choice) = &on {
+            if choice.order == orbit_flow::Order::OneByOne {
+                turns = Turns::Each;
+            } else if !self.selected_is_in(&choice.devices) {
+                turns = Turns::First;
+            }
+            if choice.devices.len() > 1 && !self.side.open {
+                self.show_side_of_run(follow, cx);
+            }
+        }
+        // Screens of devices that are off now were of the run before.
+        self.watch_side(cx);
         let cancel = CancellationToken::new();
         self.run_cancel = Some(cancel.clone());
         self.run = RunView::default();
@@ -2307,9 +2570,7 @@ impl Studio {
         self.suggestions = None;
         self.picked_rows.clear();
         self.pointers.clear();
-        // The editor follows a run of the open flow only. Steps before the start keep what
-        // they showed.
-        let follow = uses_open && paths.len() == 1;
+        // Steps before the start keep what they showed.
         let steps = self.doc.step_count().unwrap_or(0);
         if follow {
             if start_at == 0 {
@@ -2342,34 +2603,121 @@ impl Studio {
                 self.marks.entry(sub).or_insert(Mark::Waiting);
             }
         }
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut happens) = tokio::sync::mpsc::unbounded_channel();
+        let (show, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let secrets = self.secrets.clone();
         let files = paths.clone();
-        let (root, film, perf) = (self.root.clone(), self.film_runs, self.perf_open);
+        let (root, film, perf, keep) = (self.root.clone(), self.film_runs, self.perf_open, self.save_logs);
+        let named = matches!(on, Where::Named(_));
+        let power = self.power();
+        let (note_tx, notes) = tokio::sync::mpsc::unbounded_channel::<Note>();
+        let (news_tx, news) = tokio::sync::mpsc::unbounded_channel::<News>();
+        if named {
+            self.follow_devices(notes, news, cx);
+        }
         let task = self.rt.spawn(async move {
             let set = orbit_flow::load(&files);
             if set.has_errors() {
                 let first = set.diagnostics.iter().find(|d| d.is_error()).map(ToString::to_string).unwrap_or_default();
-                return Err(first);
+                return Err(format!("flow has errors: {first}"));
             }
-            let items = expand(&set, &set.roots)?;
-            let mut cfg = SchedulerConfig { strategy, ..SchedulerConfig::default() };
+            let items = expand(&set, &set.roots).map_err(|e| format!("flow has errors: {e}"))?;
+            let mut cfg = SchedulerConfig::default();
             cfg.run.env = secrets;
             cfg.run.start_at = start_at;
             cfg.run.artifacts_dir = root.join("orbit-artifacts");
+            let mut notes: Vec<String> = Vec::new();
+            let (runs, version) = (orbit_studio::runs::folder(&root), env!("CARGO_PKG_VERSION"));
+            // Runs that were not to be kept made room for this one.
+            notes.extend(orbit_runlog::drop_unkept(&runs).iter().map(ToString::to_string));
+            let meta = orbit_report::RunMeta::now(version, "Orbit app");
+            cfg.run.vault.extend(&orbit_studio::runs::known_secrets(&set, &cfg.run.env));
+            let about = orbit_runlog::About {
+                title: orbit_studio::runs::title(&items),
+                command: meta.command.clone(),
+                version: version.into(),
+                target_fps: None,
+                keep,
+            };
+            let mut recorder = match orbit_runlog::Recorder::begin(&runs, about, cfg.run.vault.clone()) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    notes.push(format!("the run is not saved: {e}"));
+                    None
+                }
+            };
+            let recorded = recorder.is_some();
+            if let Some(r) = &recorder {
+                cfg.run.artifacts_dir = r.dir().to_path_buf();
+                cfg.run.record = true;
+            }
+            let writer = tokio::spawn(async move {
+                let mut stopped = None;
+                while let Some(ev) = happens.recv().await {
+                    if let Some(why) = recorder.as_mut().and_then(|r| r.record(&ev)) {
+                        stopped = Some(format!("saving stopped, the run went on: {why}"));
+                    }
+                    let _ = show.send(ev);
+                }
+                (recorder, stopped)
+            });
             if film {
                 cfg.run.video = orbit_runner::Video::All;
             }
-            cfg.run.perf = perf;
-            let summary = run_all(slots, items, Arc::new(set), cfg, orbit_runner::EventSink::new(tx), cancel).await;
+            cfg.run.perf = perf || recorded;
+            let (set, events) = (Arc::new(set), orbit_runner::EventSink::new(tx));
+            let ran = match on {
+                Where::Named(choice) => {
+                    let power = orbit_studio::power::Reusing::new(power, slots, news_tx);
+                    let note = move |n: Note| drop(note_tx.send(n));
+                    orbit_studio::power::run_on(&power, &choice, items, set, cfg, events, note, cancel)
+                        .await
+                        .map_err(|e| format!("could not run: {}", orbit_studio::power::problem(&e)))
+                }
+                Where::Selected | Where::All { .. } => {
+                    let split = matches!(on, Where::All { split: true });
+                    cfg.strategy = if split { Strategy::Shard } else { Strategy::Replicate };
+                    Ok(run_all(slots, items, set, cfg, events, cancel).await)
+                }
+            };
+            let (recorder, stopped) = writer.await.map_err(|e| format!("the run could not be saved: {e}"))?;
+            notes.extend(stopped);
+            let summary = match ran {
+                Ok(s) => s,
+                Err(e) => {
+                    // No test ran: there is nothing to look at later.
+                    if let Some(r) = recorder {
+                        let _ = r.discard();
+                    }
+                    return Err(e);
+                }
+            };
+            let mut dir = None;
+            if let Some(r) = recorder {
+                let (at, whole) = orbit_studio::runs::finish(r, &summary, &meta);
+                if let Err(why) = whole {
+                    notes.push(format!("the saved run is not whole: {why}"));
+                }
+                dir = Some(at);
+            }
+            let used: Vec<String> = summary
+                .devices
+                .iter()
+                .map(|d| if d.name.is_empty() { d.id.to_string() } else { d.name.clone() })
+                .collect();
             let results: Vec<(PathBuf, FlowStatus)> =
                 summary.outcomes.iter().map(|o| (o.result.path.clone(), o.result.status)).collect();
-            // The next run writes to the same folder: give each video its own place.
+            // A video that would go with the next run gets its own place.
             let mut videos = Vec::new();
-            for r in summary.outcomes.iter().flat_map(|o| o.attempts.iter().chain(std::iter::once(&o.result))) {
+            // The result is the last attempt again; a test that never ran has no attempts, and no video.
+            for r in summary.outcomes.iter().flat_map(|o| &o.attempts) {
                 let device = summary.devices.iter().find(|d| d.id == r.device).map_or(r.device.as_str(), |d| &d.name);
                 let files: Vec<PathBuf> = r.artifacts.iter().filter(|f| f.exists()).cloned().collect();
-                videos.push(orbit_studio::clip::keep(&files, &root, &format!("{}-{device}", r.flow)));
+                videos.push(if keep && dir.is_some() {
+                    Ok(files.into_iter().filter(|f| f.extension().is_some_and(|e| e == "mp4")).collect())
+                } else {
+                    orbit_studio::clip::keep(&files, &root, &format!("{}-{device}", r.flow), recorded)
+                });
             }
             // What the runs found, for the Performance strip.
             let findings: Vec<String> = summary
@@ -2377,20 +2725,41 @@ impl Studio {
                 .iter()
                 .filter_map(|o| o.result.perf.as_ref().map(|p| format!("{}: {}", o.result.flow, p.text())))
                 .collect();
-            Ok((summary.exit_code(), results, videos, findings))
+            Ok((summary.exit_code(), results, videos, findings, used, dir, notes))
         });
-        let selected = self.device().map(|d| d.info.id.clone()).filter(|_| follow);
+        let shown = self.device().map(|d| d.info.id.clone());
+        let mut selected = shown.clone().filter(|_| follow);
         let started = Instant::now();
         let flow_name = match &paths[..] {
             [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             many => format!("{} flows", many.len()),
         };
-        let device_names: Vec<String> = slots_names(&self.devices, all, self.selected);
         cx.spawn(async move |this, cx| {
+            // The device the editor followed last.
+            let mut at = None;
             while let Some(ev) = rx.recv().await {
                 let alive = this.update(cx, |s, cx| {
                     s.run.apply(&ev);
+                    s.note_last_run(&ev);
                     s.log_event(&ev);
+                    if let orbit_core::RunEvent::JobStarted { device, .. } = &ev
+                        && turns != Turns::Stay
+                        && at.as_ref() != Some(device)
+                    {
+                        at = Some(device.clone());
+                        if turns == Turns::First {
+                            turns = Turns::Stay;
+                        }
+                        if follow {
+                            // The same test again, somewhere else.
+                            s.times.reset(steps);
+                            s.step_status = vec![None; steps];
+                            selected = at.clone();
+                        }
+                        if !s.select_by_id(device.as_str(), cx) {
+                            s.fleet.awaited = Some(device.clone());
+                        }
+                    }
                     s.follow_event(&ev, selected.as_ref());
                     cx.notify();
                 });
@@ -2401,6 +2770,7 @@ impl Studio {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.run_cancel = None;
+                s.fleet.awaited = None;
                 s.times.stop();
                 // What never ran (stopped, or after a failure) shows no mark.
                 use orbit_studio::subflow::Mark;
@@ -2410,7 +2780,8 @@ impl Studio {
                     s.file_status.insert(p.clone(), st);
                 }
                 match result {
-                    Ok(Ok((code, results, videos, findings))) => {
+                    Ok(Ok((code, results, videos, findings, used, dir, notes))) => {
+                        s.end_last_run(dir.clone(), cx);
                         if !findings.is_empty() {
                             for line in findings.iter().flat_map(|f| f.lines()) {
                                 s.push_log(line.to_string(), crate::theme::MUTED);
@@ -2428,10 +2799,11 @@ impl Studio {
                         if let Some(w) = worst {
                             s.history.push(pages::RunRecord {
                                 flow: flow_name.clone(),
-                                device: device_names.join(", "),
+                                device: used.join(", "),
                                 status: w,
                                 took: started.elapsed(),
                                 at: Instant::now(),
+                                dir: dir.clone(),
                             });
                         }
                         s.status =
@@ -2444,22 +2816,88 @@ impl Studio {
                             };
                             s.status = format!("{} · {line}", s.status);
                         }
+                        if let Some(dir) = dir.filter(|_| keep) {
+                            let line = format!("run saved: {}", dir.display());
+                            s.saved.push(dir);
+                            s.push_log(line, crate::theme::FAINT);
+                        }
+                        s.look_at_runs(cx);
+                        for note in notes {
+                            s.push_log(note.clone(), crate::theme::WARN);
+                            s.status = format!("{} · {note}", s.status);
+                        }
                         // Ready to be fixed and run from here.
                         let failed = s
                             .step_status
                             .iter()
                             .position(|s| matches!(s, Some(StepStatus::Failed | StepStatus::Error)));
+                        // A run that went from device to device ends on the one shown before,
+                        // unless the last one shows a failure.
+                        if let Some(id) = shown.filter(|_| turns == Turns::Each)
+                            && (failed.is_none() || s.device().is_none())
+                        {
+                            s.select_by_id(id.as_str(), cx);
+                        }
                         if let Some(i) = failed.filter(|_| follow && !s.dirty) {
                             s.go_to_step(i, cx);
                         }
                     }
-                    Ok(Err(e)) => s.status = format!("flow has errors: {e}"),
+                    Ok(Err(e)) => s.status = e,
                     Err(e) => s.status = format!("run task failed: {e}"),
+                }
+                if named {
+                    s.scans.settled();
+                    s.rescan(cx);
                 }
                 s.snapshot_at = None;
                 s.last_frame = None;
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    /// Say what happens to the devices of a run, and use or let go of them as they come and go.
+    fn follow_devices(
+        &mut self,
+        mut notes: tokio::sync::mpsc::UnboundedReceiver<Note>,
+        mut news: tokio::sync::mpsc::UnboundedReceiver<News>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            while let Some(note) = notes.recv().await {
+                let told = this.update(cx, |s, cx| {
+                    let (text, role) = devices_page::say(&note);
+                    // The result of the run is not covered by what comes after it.
+                    if s.run_cancel.is_some() {
+                        s.status = text.clone();
+                        s.last_logged = text.clone();
+                    }
+                    s.push_log(text, role);
+                    if s.page == Page::Devices {
+                        s.look_at_devices(cx);
+                    }
+                    cx.notify();
+                });
+                if told.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while let Some(n) = news.recv().await {
+                let told = this.update(cx, |s, cx| match n {
+                    News::On(slot) => s.adopt(slot, cx),
+                    News::Leaving { id, done } => {
+                        s.forget_device(&id, cx);
+                        let _ = done.send(());
+                    }
+                });
+                if told.is_err() {
+                    return;
+                }
+            }
         })
         .detach();
     }
@@ -2652,7 +3090,9 @@ impl Studio {
 
     /// Open a saved picture or video in the app the computer uses for it.
     pub fn open_saved(&mut self, file: &Path, cx: &mut Context<Self>) {
-        if file.exists() {
+        if file.starts_with(orbit_studio::runs::folder(&self.root)) && file.join("run.json").exists() {
+            self.open_results(file.to_path_buf(), cx);
+        } else if file.exists() {
             cx.open_with_system(file);
         } else {
             self.status = format!("cannot open {}: it was moved or deleted; look in the Trash", file.display());
@@ -2713,6 +3153,7 @@ impl Studio {
             Command::Overview => self.go(Page::Overview, cx),
             Command::Tests => self.go(Page::Explorer, cx),
             Command::Devices => self.go(Page::Devices, cx),
+            Command::Results => self.go(Page::Results, cx),
             Command::Settings => self.go(Page::Settings, cx),
             Command::Search => {
                 self.page = Page::Explorer;
@@ -2779,6 +3220,18 @@ impl Studio {
         cx.notify();
     }
 
+    pub fn only(&self) -> Vec<String> {
+        self.options.only.clone()
+    }
+
+    pub fn chosen_device(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn has_picture(&self) -> bool {
+        self.image.is_some()
+    }
+
     #[cfg(feature = "pictures")]
     pub fn pictures(&self) -> Option<PathBuf> {
         self.options.pictures.clone()
@@ -2798,6 +3251,34 @@ impl Studio {
             self.refresh(cx);
         }
         cx.notify();
+    }
+
+    /// Show the selected device as if it had been unplugged, or read it again (self-test).
+    pub fn hold_gone(&mut self, hold: bool, cx: &mut Context<Self>) {
+        if hold {
+            self.busy += 1;
+            let left = orbit_driver::DriverError::Disconnected {
+                device: orbit_core::DeviceId::new("a-long-serial-number-0a022"),
+                detail: "adb no longer lists it".into(),
+            };
+            self.snapshot = Some(Snapshot {
+                png: None,
+                hierarchy: Err(left.to_string()),
+                screenshot_time: Duration::ZERO,
+                hierarchy_time: Duration::ZERO,
+            });
+            self.snapshot_at = Some(Instant::now());
+        } else {
+            self.busy = self.busy.saturating_sub(1);
+            self.snapshot_at = None;
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    /// Where the device's picture goes.
+    pub fn screen_bounds(&self) -> Bounds<Pixels> {
+        self.screen_area.get()
     }
 
     /// The device and its tree, for the self-test.
@@ -2843,7 +3324,15 @@ impl Studio {
         at.is_some()
     }
 
+    pub fn has_tab(&self, path: &Path) -> bool {
+        self.tabs.iter().any(|t| t == path)
+    }
+
+    /// The untitled flow is this file from now on, with a tab of its own.
     pub fn set_untitled_path(&mut self, path: PathBuf) {
+        if !self.tabs.contains(&path) {
+            self.tabs.push(path.clone());
+        }
         self.doc = FlowDoc::new(self.doc.text(), path);
         self.untitled = false;
     }
@@ -2874,9 +3363,6 @@ impl Studio {
     }
 }
 
-/// A field whose text should not be saved: Android marks password fields; Flutter and iOS
-/// apps often only name them.
-/// Names of the devices a run uses.
 /// A video the button records.
 struct Filming {
     film: Box<dyn orbit_driver::Film>,
@@ -2889,15 +3375,8 @@ fn names(files: &[PathBuf]) -> String {
     files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ")
 }
 
-fn slots_names(devices: &[DeviceSlot], all: bool, selected: Option<usize>) -> Vec<String> {
-    let name = |d: &DeviceSlot| if d.info.name.is_empty() { d.info.id.to_string() } else { d.info.name.clone() };
-    if all {
-        devices.iter().filter(|d| d.info.status.is_online()).map(name).collect()
-    } else {
-        selected.and_then(|i| devices.get(i)).map(name).into_iter().collect()
-    }
-}
-
+/// A field whose text should not be saved: Android marks password fields; Flutter and iOS
+/// apps often only name them.
 fn looks_secret(e: &orbit_core::Element) -> bool {
     if e.password {
         return true;
@@ -2938,16 +3417,23 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Instant::now();
         self.fit_sidebar(window);
+        self.fit_inspector(window);
         self.keep_keyboard(window, cx);
         self.log_status();
         self.sync_buffer();
         let main = match self.page {
             Page::Overview => self.overview(window, cx).into_any_element(),
             Page::Devices => self.device_manager(window, cx).into_any_element(),
+            Page::Results => self.results_page(window, cx).into_any_element(),
             Page::Settings => self.settings(window, cx).into_any_element(),
             Page::Explorer => {
                 let wide = self.side.open;
                 let preview = !wide && self.own_window.is_none();
+                let props = self.sizes.props_open && (!wide || self.side_inspects());
+                let room = self.page_room(window)
+                    - 2. * layout::PAD
+                    - if preview { self.preview_width(window) + layout::SPLIT_W } else { 0. }
+                    - if props { self.sizes.props + layout::SPLIT_W } else { 0. };
                 let middle = if wide {
                     self.side_by_side(window, cx).into_any_element()
                 } else {
@@ -2958,30 +3444,39 @@ impl Render for Studio {
                         .flex()
                         .flex_col()
                         .when(self.own_window.is_some(), |d| d.child(self.own_window_bar(cx)))
-                        .child(self.editor(window, cx))
+                        .child(self.editor(None, window, cx))
                         .into_any_element()
                 };
+                let code = !self.code_gives_way();
+                let height = f32::from(window.viewport_size().height)
+                    - crate::window::BAR_H
+                    - layout::STATUS_H
+                    - 2. * layout::PAD
+                    - layout::SPLIT_W;
+                self.bottom_h.set(self.sizes.bottom_in(height, wide));
                 div()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .p(px(layout::PAD))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(middle)
-                            .when(self.sizes.bottom_open, |d| d.child(self.splitter(Split::Bottom, cx)))
-                            .child(self.bottom_panel(cx)),
-                    )
-                    .when(preview, |d| d.child(self.splitter(Split::Preview, cx)).child(self.preview(window, cx)))
-                    .when(self.sizes.props_open && !wide, |d| {
-                        d.child(self.splitter(Split::Props, cx)).child(self.inspector(window, cx))
+                    .justify_center()
+                    .when(code, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .child(middle)
+                                .when(self.sizes.bottom_open, |d| d.child(self.splitter(Split::Bottom, cx)))
+                                .child(self.bottom_panel(room, cx)),
+                        )
                     })
+                    .when(preview && code, |d| d.child(self.splitter(Split::Preview, cx)))
+                    .when(preview, |d| d.child(self.preview(window, cx)))
+                    .when(props, |d| d.child(self.splitter(Split::Props, cx)).child(self.inspector(window, cx)))
                     .into_any_element()
             }
         };

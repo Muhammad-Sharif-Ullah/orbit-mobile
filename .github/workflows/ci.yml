@@ -37,13 +37,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Lint on every OS too: Windows-only code (`cfg(windows)`) is only checked there.
       - run: cargo clippy --workspace --exclude orbit-desktop --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude orbit-desktop
+      - run: cargo test --workspace --exclude orbit-desktop --no-fail-fast
       - run: cargo test -p orbit-flow --no-default-features
       - name: Validate example flows
         run: cargo run -q -p orbit-cli -- validate examples/flows examples/android
@@ -64,7 +65,8 @@ jobs:
       - name: Check the Android agent jar
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
-          cargo run -p xtask -- build-agent --check
+          # Another javac orders the strings differently: with 25 the same sources give another jar.
+          PATH="$JAVA_HOME_21_X64/bin:$PATH" JAVA_HOME="$JAVA_HOME_21_X64" cargo run -p xtask -- build-agent --check
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -86,6 +88,7 @@ jobs:
           # bench fails if the agent does not run; its numbers are kept with the report
           # (shared CI emulators are too noisy to gate on speed; the mock bench test gates scaling).
           script: |
+            ./.github/wait-for-emulator.sh
             ./target/release/orbit doctor
             ./target/release/orbit run examples/android --retries 1 --artifacts-dir orbit-artifacts
             ./target/release/orbit bench --app com.android.settings --reads 20 --compare --json > orbit-artifacts/bench.json

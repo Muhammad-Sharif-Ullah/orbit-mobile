@@ -20,4 +20,6 @@ cargo run -p xtask -- build-agent --check  # CI: fail if the committed jar is st
 The build runs twice and checks that both jars are byte-identical. The jar is committed, so
 building Orbit itself needs no Java.
 
-The protocol is described at the top of `src/dev/orbit/agent/Agent.java`.
+The protocol is described at the top of `src/dev/orbit/agent/Agent.java`. `Pictures.java` is a second
+program in the same jar, for the live screen of the desktop app: it mirrors the screen and never
+waits for a step.

@@ -10,6 +10,7 @@
 mod spec;
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,10 +18,41 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use orbit_core::{Bounds, DeviceId, DeviceInfo, DeviceStatus, Element, Hierarchy, Platform, Point, Size};
-use orbit_driver::{Driver, DriverError, Health, Key, LaunchOptions, Result, SystemAlert};
+use orbit_driver::{
+    AppEnd, AppLine, AppLog, AppNews, Driver, DriverError, Frame, FrameFormat, Health, Key, LaunchOptions, LogLevel,
+    Result, SystemAlert,
+};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub use spec::{SpecError, load_spec};
+
+/// The elements of a screen as boxes, at a quarter of its size.
+fn drawn(h: &Hierarchy) -> Frame {
+    const LESS: i32 = 4;
+    let (w, high) = ((h.screen.width / LESS).clamp(1, 1000), (h.screen.height / LESS).clamp(1, 1000));
+    let mut bytes = [0x2e, 0x26, 0x22, 0xff].repeat((w * high) as usize);
+    for e in &h.nodes {
+        let color: [u8; 4] = match e.class.rsplit('.').next().unwrap_or_default() {
+            "Button" => [0xe0, 0x80, 0x30, 0xff],
+            "EditText" => [0x58, 0x4c, 0x46, 0xff],
+            _ if !e.text.is_empty() => [0xb8, 0xb0, 0xa8, 0xff],
+            _ => continue,
+        };
+        // Words are a bar in the middle of their place.
+        let lower = if e.class.ends_with("TextView") { e.bounds.height() / 3 } else { 0 };
+        let b = e.bounds;
+        for y in ((b.top + lower) / LESS).max(0)..((b.bottom - lower) / LESS).min(high) {
+            for x in (b.left / LESS).max(0)..(b.right / LESS).min(w) {
+                let at = ((y * w + x) * 4) as usize;
+                if let Some(pixel) = bytes.get_mut(at..at + 4) {
+                    pixel.copy_from_slice(&color);
+                }
+            }
+        }
+    }
+    Frame { bytes, format: FrameFormat::Bgra { width: w as u32, height: high as u32 } }
+}
 
 /// A 1×1 transparent PNG, returned when a screen has no screenshot of its own.
 pub const BLANK_PNG: &[u8] = &[
@@ -37,11 +69,13 @@ pub struct Screen {
     pub png: Option<Vec<u8>>,
     /// Indices of elements whose text changes on every read (a clock, a counter).
     pub volatile: Vec<usize>,
+    /// What the app writes to its log when this screen comes up.
+    pub log: Vec<String>,
 }
 
 impl Screen {
     pub fn new(hierarchy: Hierarchy) -> Self {
-        Self { hierarchy, png: None, volatile: Vec::new() }
+        Self { hierarchy, ..Default::default() }
     }
 
     /// Build a screen from `uiautomator dump` XML.
@@ -81,6 +115,14 @@ pub struct MockApp {
     pub start: String,
     pub screens: BTreeMap<String, Screen>,
     pub transitions: Vec<Transition>,
+    /// What the app writes to its log when it starts.
+    pub log: Vec<String>,
+    /// Whom it talks to while it is open.
+    pub servers: Vec<SocketAddr>,
+    /// What was thrown when it goes to `!crash`.
+    pub crash: String,
+    /// How long it says its start took.
+    pub start_time: Option<Duration>,
 }
 
 /// Fault injection knobs. All default to "behave perfectly".
@@ -97,6 +139,16 @@ pub struct Faults {
     /// A permission dialog slides up for this long after it was first read. As on Android, it is
     /// read lower than where it ends, and a tap is held back until it has arrived.
     pub dialog_slides_for: Duration,
+    /// How long a quick picture of the screen takes.
+    pub picture_takes: Duration,
+    /// How long reading the performance of the app takes.
+    pub reading_takes: Duration,
+    /// How long starting an app takes; a copy that is open stays until then.
+    pub launch_takes: Duration,
+    /// The device has no log of an app to give.
+    pub no_app_log: bool,
+    /// The app is only there after an install.
+    pub not_installed: bool,
 }
 
 /// One thing a test did to the device, for assertions.
@@ -124,6 +176,8 @@ pub enum Action {
 #[derive(Debug, Default)]
 struct State {
     foreground: Option<String>,
+    /// The process of the app; every fresh start is a new one, as on a phone.
+    process: u32,
     screen: String,
     history: Vec<String>,
     /// A transition that has fired but whose screen is not visible yet.
@@ -140,6 +194,61 @@ struct State {
     reads: u64,
     /// The app sent away with Home, still on its screen.
     backgrounded: Option<String>,
+    /// An install happened.
+    installed: bool,
+    /// The process and the screen whose lines were written last.
+    told: Option<(u32, usize)>,
+}
+
+/// What the app wrote so far, and a bell for whoever reads it.
+#[derive(Default)]
+struct Written {
+    news: Mutex<Vec<(Instant, AppNews)>>,
+    more: Notify,
+}
+
+impl Written {
+    fn lock(&self) -> MutexGuard<'_, Vec<(Instant, AppNews)>> {
+        self.news.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+struct MockLog {
+    written: Arc<Written>,
+    opened: Instant,
+    read: usize,
+}
+
+impl MockLog {
+    fn take(&mut self) -> Option<AppNews> {
+        let (when, mut news) = self.written.lock().get(self.read).cloned()?;
+        self.read += 1;
+        let since = when.saturating_duration_since(self.opened);
+        match &mut news {
+            AppNews::Line(l) => l.at = since,
+            AppNews::Started { at, .. } => *at = since,
+            AppNews::Ended(e) => e.at = since,
+            AppNews::Missing(_) => {}
+        }
+        Some(news)
+    }
+}
+
+#[async_trait]
+impl AppLog for MockLog {
+    async fn next(&mut self) -> Option<AppNews> {
+        loop {
+            if let Some(news) = self.take() {
+                return Some(news);
+            }
+            let written = Arc::clone(&self.written);
+            written.more.notified().await;
+        }
+    }
+
+    async fn finish(mut self: Box<Self>) -> Vec<AppNews> {
+        std::iter::from_fn(|| self.take()).collect()
+    }
 }
 
 /// A fake device.
@@ -151,6 +260,8 @@ pub struct MockDevice {
     state: Mutex<State>,
     calls: AtomicU64,
     unplugged: Arc<AtomicBool>,
+    written: Arc<Written>,
+    in_use: Option<std::path::PathBuf>,
 }
 
 impl MockDevice {
@@ -170,6 +281,8 @@ impl MockDevice {
             state: Mutex::new(State::default()),
             calls: AtomicU64::new(0),
             unplugged: Arc::new(AtomicBool::new(false)),
+            written: Arc::default(),
+            in_use: None,
         }
     }
 
@@ -193,8 +306,20 @@ impl MockDevice {
         self
     }
 
+    /// A phone one can hold, not an emulator or simulator.
+    pub fn real(mut self) -> Self {
+        self.info.is_emulator = false;
+        self
+    }
+
     pub fn with_tags(mut self, tags: &[&str]) -> Self {
         self.info.tags = tags.iter().map(|t| t.to_string()).collect();
+        self
+    }
+
+    /// Other processes that use this device note it in this folder.
+    pub fn with_in_use_folder(mut self, folder: &Path) -> Self {
+        self.in_use = Some(folder.to_path_buf());
         self
     }
 
@@ -248,6 +373,48 @@ impl MockDevice {
         Ok(())
     }
 
+    /// The app writes to its log, as if by itself.
+    pub fn write_log(&self, text: &str) {
+        let pid = self.lock().process;
+        self.tell(Instant::now(), pid, LogLevel::Info, text);
+    }
+
+    fn tell(&self, when: Instant, pid: u32, level: LogLevel, text: &str) {
+        let line = AppLine { at: Duration::ZERO, level, tag: "app".into(), text: text.into(), pid };
+        self.news(when, AppNews::Line(line));
+    }
+
+    fn news(&self, when: Instant, news: AppNews) {
+        self.written.lock().push((when, news));
+        self.written.more.notify_one();
+    }
+
+    /// Write what the app writes when it came to the screen it is on.
+    fn tell_screen(&self, st: &mut State) {
+        let Some(app) = self.foreground_app(st) else { return };
+        let here = (st.process, st.history.len());
+        if st.told == Some(here) {
+            return;
+        }
+        let new_process = st.told.is_none_or(|t| t.0 != st.process);
+        st.told = Some(here);
+        let now = Instant::now();
+        if new_process {
+            if let Some(took) = app.start_time {
+                self.news(now, AppNews::Started { at: Duration::ZERO, took });
+            }
+            app.log.iter().for_each(|l| self.tell(now, st.process, LogLevel::Info, l));
+        }
+        if let Some(screen) = app.screens.get(&st.screen) {
+            screen.log.iter().for_each(|l| self.tell(now, st.process, LogLevel::Info, l));
+        }
+        if st.screen == "!crash" {
+            self.tell(now, st.process, LogLevel::Error, &app.crash);
+            let how = format!("The app crashed: {}", app.crash);
+            self.news(now, AppNews::Ended(AppEnd { at: Duration::ZERO, crash: true, how, helper: false }));
+        }
+    }
+
     fn app(&self, package: &str) -> Option<&MockApp> {
         self.apps.get(package)
     }
@@ -263,6 +430,7 @@ impl MockDevice {
 
     fn render(&self, st: &mut State) -> Hierarchy {
         settle_pending(st);
+        self.tell_screen(st);
         st.tick += 1;
         let Some(app) = self.foreground_app(st) else {
             return launcher();
@@ -316,6 +484,7 @@ impl MockDevice {
         if let Some(t) = hit {
             st.pending = Some((t.to.clone(), Instant::now() + t.delay, t.animate_reads));
             settle_pending(st);
+            self.tell_screen(st);
         }
     }
 }
@@ -379,6 +548,10 @@ fn element_names(e: &Element) -> [&str; 4] {
 impl Driver for MockDevice {
     fn id(&self) -> &DeviceId {
         &self.id
+    }
+
+    fn in_use_folder(&self) -> Option<std::path::PathBuf> {
+        self.in_use.clone()
     }
 
     fn platform(&self) -> Platform {
@@ -547,7 +720,9 @@ impl Driver for MockDevice {
 
     async fn install_app(&self, file: &std::path::Path) -> Result<()> {
         self.call("install").await?;
-        self.lock().log.push(Action::Install(file.to_path_buf()));
+        let mut st = self.lock();
+        st.installed = true;
+        st.log.push(Action::Install(file.to_path_buf()));
         Ok(())
     }
 
@@ -562,23 +737,37 @@ impl Driver for MockDevice {
     async fn app_stats(&self, app: &str) -> Result<orbit_driver::AppStats> {
         let n = self.calls.load(Ordering::SeqCst);
         self.call("app_stats").await?;
+        tokio::time::sleep(self.faults.reading_takes).await;
         let st = self.lock();
         if st.foreground.as_deref() != Some(app) {
-            return Err(DriverError::Command {
-                device: self.id.clone(),
-                op: "performance".into(),
-                detail: format!("{app} is not running. Start it (a `launch` step) to measure it"),
-            });
+            return Err(DriverError::AppNotRunning { device: self.id.clone(), app: app.into(), net: None });
         }
         let taps = st.log.iter().filter(|a| matches!(a, Action::Tap(_))).count() as u64;
         Ok(orbit_driver::AppStats {
-            cpu_time: Duration::from_millis(n * 10),
-            memory: (50 + taps) * 1024 * 1024,
+            cpu_time: Some([(st.process, Duration::from_millis(n * 10))].into()),
+            cpu_at: None,
+            net_process: None,
+            memory: Some((50 + taps) * 1024 * 1024),
             rx: Some(n * 1000),
             tx: Some(n * 100),
             frames: None,
+            servers: Some(self.app(app).map(|a| a.servers.iter().copied().collect()).unwrap_or_default()),
             missing: vec!["frames: a simulated phone draws no frames".into()],
         })
+    }
+
+    async fn app_log(&self, app: &str) -> Result<Box<dyn AppLog>> {
+        if self.faults.no_app_log {
+            return Err(DriverError::Unsupported {
+                op: "app log".into(),
+                detail: "a simulated phone was told to have none".into(),
+            });
+        }
+        if self.app(app).is_none() || (self.faults.not_installed && !self.lock().installed) {
+            return Err(DriverError::AppNotInstalled { device: self.id.clone(), app: app.to_string() });
+        }
+        let read = self.written.lock().len();
+        Ok(Box::new(MockLog { written: Arc::clone(&self.written), opened: Instant::now(), read }))
     }
 
     async fn screenshot(&self) -> Result<Vec<u8>> {
@@ -589,6 +778,28 @@ impl Driver for MockDevice {
         Ok(png.unwrap_or_else(|| BLANK_PNG.to_vec()))
     }
 
+    /// What is on the screen, drawn as plain boxes: a simulated phone has no pixels.
+    async fn preview_frame(&self) -> Result<Frame> {
+        self.call("preview_frame").await?;
+        let st = self.lock();
+        let screen = self.foreground_app(&st).and_then(|a| a.screens.get(&st.screen));
+        Ok(match screen {
+            Some(Screen { png: Some(png), .. }) => Frame { bytes: png.clone(), format: FrameFormat::Png },
+            Some(s) => drawn(&s.hierarchy),
+            // The launcher.
+            None => drawn(&Hierarchy::new(Vec::new(), Size::new(1080, 2400))),
+        })
+    }
+
+    async fn picture(&self) -> Result<Frame> {
+        tokio::time::sleep(self.faults.picture_takes).await;
+        Ok(Frame { bytes: self.screenshot().await?, format: FrameFormat::Png })
+    }
+
+    async fn app_version(&self, app: &str) -> Result<Option<String>> {
+        Ok(self.app(app).map(|_| "1.0".into()))
+    }
+
     async fn film(&self) -> Result<Box<dyn orbit_driver::Film>> {
         self.call("film").await?;
         Ok(Box::new(MockFilm))
@@ -596,7 +807,9 @@ impl Driver for MockDevice {
 
     async fn launch_app(&self, app: &str, options: &LaunchOptions) -> Result<()> {
         self.call("launch_app").await?;
-        let Some(start) = self.app(app).map(|a| a.start.clone()) else {
+        tokio::time::sleep(self.faults.launch_takes).await;
+        let there = !self.faults.not_installed || self.lock().installed;
+        let Some(start) = self.app(app).filter(|_| there).map(|a| a.start.clone()) else {
             return Err(DriverError::AppNotInstalled { device: self.id.clone(), app: app.to_string() });
         };
         let mut st = self.lock();
@@ -607,6 +820,7 @@ impl Driver for MockDevice {
         let resumes = st.foreground.as_deref() == Some(app) || st.backgrounded.as_deref() == Some(app);
         st.backgrounded = None;
         if options.stop_first || !resumes {
+            st.process += 1;
             st.screen = start;
             st.typed.clear(); // a fresh start has empty fields
             st.history.clear();
@@ -615,6 +829,7 @@ impl Driver for MockDevice {
             st.keyboard = false;
         }
         st.foreground = Some(app.to_string());
+        self.tell_screen(&mut st);
         Ok(())
     }
 
@@ -718,6 +933,7 @@ pub mod build {
                 Transition { delay: Duration::from_millis(800), animate_reads: 2, ..tap("login", "login", "home") },
                 tap("home", "logout", "login"),
             ],
+            ..Default::default()
         }
     }
 }
@@ -760,6 +976,18 @@ mod tests {
         assert_eq!(d.current_screen(), "login", "home appears only after the delay");
         tokio::time::sleep(Duration::from_millis(801)).await;
         assert_eq!(d.current_screen(), "home");
+    }
+
+    #[tokio::test]
+    async fn the_live_preview_shows_where_the_elements_are() {
+        let d = device();
+        d.launch_app("com.example", &LaunchOptions::default()).await.unwrap();
+        let f = d.preview_frame().await.unwrap();
+        let FrameFormat::Bgra { width, height } = f.format else { panic!("{:?}", f.format) };
+        assert_eq!(f.bytes.len(), (width * height * 4) as usize);
+        let at = |x: u32, y: u32| f.bytes[((y / 4 * width + x / 4) * 4) as usize..][..4].to_vec();
+        assert_ne!(at(500, 950), at(500, 1300), "the button is not the background");
+        assert_eq!(d.picture().await.unwrap().format, FrameFormat::Png, "a run's record stays as it was");
     }
 
     #[tokio::test(start_paused = true)]

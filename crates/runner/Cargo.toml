@@ -13,10 +13,13 @@ orbit-driver.workspace = true
 orbit-flow = { workspace = true, default-features = false }
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+png.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "macros", "fs", "rt"] }
 tokio-util.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 orbit-mock.workspace = true
 orbit-flow = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync", "macros", "fs", "rt", "rt-multi-thread", "test-util"] }

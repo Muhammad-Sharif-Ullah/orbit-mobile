@@ -4,15 +4,19 @@ Orbit runs the same flows on booted iOS simulators and on connected iPhones and 
 with Xcode; devices need iOS 17+ and Xcode 15+).
 
 ```sh
-xcrun simctl boot <UDID>                     # or open Simulator.app
+orbit devices start "iPhone 18 Pro"          # without a window; --window for one
 orbit devices                                # booted simulators are listed with platform ios
 orbit inspect -d <UDID>                      # what is on screen, with a selector per element
 orbit run examples/ios/settings.yaml -d <UDID> -v
 orbit run flows/ -d <UDID1> -d <UDID2>       # several simulators in parallel
+orbit devices stop "iPhone 18 Pro"
 orbit-desktop                                # booted simulators appear in the device list
 ```
 
-A simulator or device is used only when it is named with `-d` (UDID or name), so one you have
+The first use after a start takes longer: Orbit's helper has to start on the simulator (about half
+a minute). Orbit counts that as starting, not as test time.
+
+A simulator or device is used only when it is named with `-d` or in `run_on` (UDID or name), so one you have
 open for other work is never picked by accident.
 
 ## Real iPhones and iPads
@@ -107,8 +111,8 @@ simulators `launch: { permissions: grant }` avoids most prompts. See
   run does not wait for its start. Each takes about 115 MB, so the ones not in use are left to end
   when macOS reports that memory is short. Two Orbits (app and CLI) that need the same helper at once
   share one start.
-- Real devices: verified up to the trust step on an iPad (10th gen, iOS 27.2.1); the checklist
-  was tested with simulated devices only.
+- Real devices: a whole login test passes on a real iPad. A real iPhone is not confirmed yet, and
+  CPU and memory are not measured on real devices.
 - `back` on an iPad can tap the wrong button in a split view.
 
 ## Background on real devices (research, 2026-12-11)
@@ -124,7 +128,7 @@ Sources: [Appium XCUITest real-device configuration](https://appium.github.io/ap
 - **Simulator:** `simctl io recordVideo`. It stores a picture only when the screen changes, and a
   turned screen is filmed upright.
 - **Real iPhone or iPad:** there is no recorder Orbit can start, so the helper joins its own
-  screenshots into an MP4: about four pictures a second, at most 1280 pixels high. Steps can take
+  pictures into an MP4: up to 20 a second (15 measured on an iPad Pro), at most 1280 pixels wide or high. Steps can take
   slightly longer meanwhile. A video started with the app's button ends when a test run on that
   device ends, because the helper ends with it; what was filmed until then is kept.
 

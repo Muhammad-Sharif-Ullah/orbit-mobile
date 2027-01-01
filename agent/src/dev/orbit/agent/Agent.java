@@ -69,6 +69,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 public final class Agent {
     static final String VERSION = "1";
@@ -608,9 +609,12 @@ public final class Agent {
     }
 
     /**
-     * Delete the last {@code count} characters of the focused field. Sets the text through
-     * accessibility when the field allows it (one call; key presses take ~90 ms each in some
-     * apps), else presses End and Delete.
+     * Delete the last {@code count} characters of the focused field: select them and press Delete
+     * once (key presses take ~90 ms each in some apps). A field that cannot select gets its text
+     * set instead, and one that allows neither gets End and Delete presses.
+     *
+     * Setting the text is not the first choice: a key sent right after it was lost in about 1 of 5
+     * tries when the field had just been tapped (Settings' search, Android 17).
      */
     void erase(int count) {
         if (Build.VERSION.SDK_INT >= 34) {
@@ -622,15 +626,20 @@ public final class Agent {
         }
         AccessibilityNodeInfo field = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
         if (field != null && field.isEditable()) {
-            CharSequence current = field.getText();
-            String text = current == null || (Build.VERSION.SDK_INT >= 26 && field.isShowingHintText())
-                    ? "" : current.toString();
+            if (Build.VERSION.SDK_INT >= 26 && field.isShowingHintText()) {
+                return; // Empty already.
+            }
+            String text = typedText(field);
             int length = text.codePointCount(0, text.length());
+            int from = count >= length ? 0 : text.offsetByCodePoints(0, length - count);
+            if (from < text.length() && deleteFrom(field, from, text.length())) {
+                return;
+            }
             // A password field shows dots, so only "everything" can be computed from it.
-            if (count >= length || !field.isPassword()) {
-                String rest = count >= length ? "" : text.substring(0, text.offsetByCodePoints(0, length - count));
+            if (from == 0 || !field.isPassword()) {
                 Bundle args = new Bundle();
-                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, rest);
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        text.substring(0, from));
                 if (field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                     return;
                 }
@@ -642,6 +651,47 @@ public final class Agent {
         }
     }
 
+    /** What is in the field, without the hint an empty one shows. */
+    static String typedText(AccessibilityNodeInfo field) {
+        CharSequence text = field.getText();
+        return text == null || (Build.VERSION.SDK_INT >= 26 && field.isShowingHintText()) ? "" : text.toString();
+    }
+
+    /**
+     * Select from {@code from} to the end and press Delete. False when the field did not select
+     * exactly that (nothing was pressed then) or its text is not gone soon after.
+     */
+    boolean deleteFrom(AccessibilityNodeInfo field, int from, int end) {
+        Bundle args = new Bundle();
+        args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, from);
+        args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, end);
+        if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)) {
+            return false;
+        }
+        // Some apps tell of the new selection, and of the new text, a frame or two later.
+        if (!comesTrue(field, () -> field.getTextSelectionStart() == from && field.getTextSelectionEnd() == end)) {
+            return false;
+        }
+        key(KeyEvent.KEYCODE_DEL);
+        // Delete was pressed: the caller must not press it again for part of a password, where it
+        // cannot set the rest either.
+        return comesTrue(field, () -> typedText(field).length() <= from) || (from > 0 && field.isPassword());
+    }
+
+    /** Read the field again until {@code wanted} holds, for at most 300 ms. */
+    static boolean comesTrue(AccessibilityNodeInfo field, BooleanSupplier wanted) {
+        long until = SystemClock.uptimeMillis() + 300;
+        while (true) {
+            if (field.refresh() && wanted.getAsBoolean()) {
+                return true;
+            }
+            if (SystemClock.uptimeMillis() >= until) {
+                return false;
+            }
+            SystemClock.sleep(10);
+        }
+    }
+
     void type(String text) {
         if (text.isEmpty()) {
             return;
@@ -649,6 +699,12 @@ public final class Agent {
         KeyEvent[] events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray());
         if (events != null) {
             for (KeyEvent e : events) {
+                // The key of a capital or a sign says itself that Shift is held. Pressing and
+                // letting go of Shift around each one only adds two keys for the app to handle:
+                // about 20 ms each in a Flutter app.
+                if (KeyEvent.isModifierKey(e.getKeyCode())) {
+                    continue;
+                }
                 inject(KeyEvent.changeTimeRepeat(e, SystemClock.uptimeMillis(), 0));
             }
             return;

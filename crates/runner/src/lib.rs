@@ -7,9 +7,12 @@
 //! Smart waiting (see [`wait`]): element steps poll the hierarchy with a growing interval until
 //! the element is there *and* the screen has settled, instead of sleeping for fixed times.
 
+mod app_log;
 pub mod dotenv;
 mod exec;
+mod net_line;
 pub mod perf;
+mod picture;
 mod wait;
 
 use std::collections::BTreeMap;
@@ -17,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use orbit_core::secrets::{Secrets, Vault};
 use orbit_core::{DeviceId, FlowStatus, RunEvent, StepStatus};
 use orbit_driver::Driver;
 use orbit_flow::{Flow, FlowSet};
@@ -56,6 +60,12 @@ pub struct RunConfig {
     pub start_at: usize,
     /// Read the app's CPU, memory, data and frames about once a second while the flow runs.
     pub perf: bool,
+    /// Frames per second a slow frame is measured against; `None`: the screen's own rate.
+    pub target_fps: Option<u32>,
+    /// Take a picture and the elements of the screen at every step that touches the device.
+    pub record: bool,
+    /// The secrets of the whole run, filled by its jobs.
+    pub vault: Vault,
 }
 
 impl Default for RunConfig {
@@ -70,6 +80,9 @@ impl Default for RunConfig {
             teardown_grace: Duration::from_secs(30),
             start_at: 0,
             perf: false,
+            target_fps: None,
+            record: false,
+            vault: Vault::default(),
         }
     }
 }
@@ -135,6 +148,8 @@ pub struct FlowResult {
     pub artifacts: Vec<PathBuf>,
     /// When performance was measured (`RunConfig::perf`).
     pub perf: Option<perf::PerfSummary>,
+    /// The secret values this job knew. Whatever writes the result to a file hides them.
+    pub secrets: Secrets,
 }
 
 /// Everything one job needs.

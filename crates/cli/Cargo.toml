@@ -21,6 +21,7 @@ orbit-studio.workspace = true
 orbit-mock.workspace = true
 orbit-runner.workspace = true
 orbit-scheduler.workspace = true
+orbit-runlog.workspace = true
 orbit-report.workspace = true
 orbit-flow = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }

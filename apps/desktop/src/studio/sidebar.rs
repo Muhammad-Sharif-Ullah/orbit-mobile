@@ -44,6 +44,12 @@ impl Studio {
         if page == Page::Overview && self.env.is_none() {
             self.load_env(cx);
         }
+        if page == Page::Devices {
+            self.look_at_devices(cx);
+        }
+        if page == Page::Results {
+            self.look_at_runs(cx);
+        }
         cx.notify();
     }
 
@@ -62,6 +68,9 @@ impl Studio {
             .when(!folded && count > 0, |d| d.child(div().text_xs().text_color(c(FAINT)).child(count.to_string())));
         let overview = item(Page::Overview, Icon::Home, "go-overview", "Overview");
         let tests = item(Page::Explorer, Icon::Files, "go-tests", "Tests");
+        let runs = self.results.shelf.runs().count();
+        let results = item(Page::Results, Icon::Pulse, "go-results", "Analytics")
+            .when(!folded && runs > 0, |d| d.child(div().text_xs().text_color(c(FAINT)).child(runs.to_string())));
         let alerts = self.settings_alerts();
         let settings = item(Page::Settings, Icon::Settings, "go-settings", "Settings").when(alerts > 0, |d| {
             // A count on the gear, like an app badge.
@@ -97,7 +106,12 @@ impl Studio {
             .child(overview)
             .child(tests)
             .child(devices)
-            .map(|d| if folded { d.child(div().flex_1()) } else { d.child(self.explorer(window, cx)) })
+            .child(results)
+            .map(|d| match (folded, self.page) {
+                (true, _) => d.child(div().flex_1()),
+                (_, Page::Results) => d.child(self.runs_list(false, cx)),
+                _ => d.child(self.explorer(window, cx)),
+            })
             .child(settings)
             .child(
                 // Fold the side bar to its icons, or open it again (also ⌘B).

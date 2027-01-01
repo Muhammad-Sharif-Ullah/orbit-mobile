@@ -102,6 +102,13 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force shots/windows | Out-Null
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          # Windows keeps a window within its screen, and this one starts at 1024 x 768.
+          foreach ($size in (1920, 1080), (1600, 900), (1280, 1024)) {
+            try { Set-DisplayResolution -Width $size[0] -Height $size[1] -Force } catch { Write-Host $_ }
+            Start-Sleep 2
+            if ([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width -gt 1024) { break }
+          }
+          Get-DisplayResolution
           $app = Start-Process ./target/debug/orbit-desktop.exe -ArgumentList '--selftest' -PassThru -NoNewWindow -RedirectStandardOutput out.txt -RedirectStandardError err.txt
           $null = $app.Handle
           for ($i = 1; -not $app.HasExited -and $i -le 80; $i++) {
@@ -116,12 +123,6 @@ jobs:
           Get-Content out.txt, err.txt
           $code = $app.ExitCode
           # One picture of the shop example after its test has run.
-          foreach ($size in (1920, 1080), (1600, 900), (1280, 1024)) {
-            try { Set-DisplayResolution -Width $size[0] -Height $size[1] -Force } catch { Write-Host $_ }
-            Start-Sleep 2
-            if ([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width -gt 1024) { break }
-          }
-          Get-DisplayResolution
           New-Item -ItemType Directory -Force "$env:APPDATA/orbit" | Out-Null
           "material=solid`ntheme=light" | Set-Content "$env:APPDATA/orbit/desktop-look"
           $shop = Start-Process ./target/debug/orbit-desktop.exe -ArgumentList 'examples/shop/buy-two-lamps.yaml --mock examples/mock/shop-app/app.yaml --no-android' -PassThru

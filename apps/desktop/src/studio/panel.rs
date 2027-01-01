@@ -18,7 +18,8 @@ use crate::theme::{
 };
 
 impl Studio {
-    pub(super) fn bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `room`: how wide it is.
+    pub(super) fn bottom_panel(&self, room: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |t: BottomTab, label: String, id: &'static str| {
             let active = self.bottom == t && self.sizes.bottom_open;
             segment(id, active).child(label).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
@@ -39,41 +40,40 @@ impl Studio {
         };
         let failed =
             self.step_status.iter().filter(|s| matches!(s, Some(StepStatus::Failed | StepStatus::Error))).count();
-        let steps_label = if failed > 0 { format!("Test Steps ({failed} failed)") } else { "Test Steps".to_string() };
-        let header = div()
+        let width = f32::from(self.panel_w.get());
+        let narrow = width > 0. && width < if failed > 0 { 390. } else { 320. };
+        let steps_label = match (failed, narrow) {
+            (0, false) => "Test Steps".to_string(),
+            (0, true) => "Steps".to_string(),
+            (n, false) => format!("Test Steps ({n} failed)"),
+            (n, true) => format!("Steps ✗{n}"),
+        };
+        let tools = div()
             .flex()
-            .items_center()
-            .h(px(40.))
-            .pl_2()
             .flex_none()
-            .pr_2()
-            .border_b_1()
-            .border_color(c(LINE))
-            .child(
-                segmented()
-                    .child(tab(BottomTab::Output, "Output".into(), "bt-output"))
-                    .child(tab(BottomTab::Steps, steps_label, "bt-steps"))
-                    .child(tab(BottomTab::Results, "Results".into(), "bt-results")),
-            )
-            .child(div().flex_1())
+            .items_center()
             .when(self.sizes.bottom_open, |d| {
                 let text = self.panel_text();
-                d.child(icon_button(
-                    "copy-panel",
-                    "Copy everything in this tab",
-                    crate::icons::Icon::Copy,
-                    !text.is_empty(),
-                    cx.listener(|s, _: &ClickEvent, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(s.panel_text()));
-                        s.status = match s.bottom {
-                            BottomTab::Output => "copied the output",
-                            BottomTab::Steps => "copied the test steps",
-                            BottomTab::Results => "copied the results",
-                        }
-                        .into();
-                        cx.notify();
-                    }),
-                ))
+                d.child(
+                    icon_button(
+                        "copy-panel",
+                        "Copy everything in this tab",
+                        crate::icons::Icon::Copy,
+                        !text.is_empty(),
+                        cx.listener(|s, _: &ClickEvent, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(s.panel_text()));
+                            s.status = match s.bottom {
+                                BottomTab::Output => "copied the output",
+                                BottomTab::Steps => "copied the test steps",
+                                BottomTab::Results => "copied the results",
+                            }
+                            .into();
+                            cx.notify();
+                        }),
+                    )
+                    .relative()
+                    .child(self.part_of("panel", "copy")),
+                )
             })
             .when(self.bottom == BottomTab::Output && self.sizes.bottom_open, |d| {
                 d.child(icon_button(
@@ -87,18 +87,60 @@ impl Studio {
                         cx.notify();
                     }),
                 ))
-            })
-            .child(icon_button(
-                "fold-bottom",
-                "Show or hide this panel",
-                if self.sizes.bottom_open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ArrowUp },
-                true,
-                cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.sizes.bottom_open = !s.sizes.bottom_open;
-                    s.save_panels();
-                    cx.notify();
-                }),
-            ));
+            });
+        // With little room they get a line of their own.
+        let (beside, below) = if narrow { (None, Some(tools)) } else { (Some(tools), None) };
+        let measure = {
+            let width = std::rc::Rc::clone(&self.panel_w);
+            gpui::canvas(
+                move |b, window, _| {
+                    if width.replace(b.size.width) != b.size.width {
+                        // This frame was laid out for the width before.
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(40.))
+            .pl_2()
+            .flex_none()
+            .pr_2()
+            .border_b_1()
+            .border_color(c(LINE))
+            .relative()
+            .child(self.room("panel"))
+            .child(measure)
+            .child(
+                segmented()
+                    .child(tab(BottomTab::Output, "Output".into(), "bt-output"))
+                    .child(tab(BottomTab::Steps, steps_label, "bt-steps"))
+                    .child(tab(BottomTab::Results, "Results".into(), "bt-results")),
+            )
+            .child(div().flex_1())
+            .children(beside)
+            .child(
+                icon_button(
+                    "fold-bottom",
+                    "Show or hide this panel",
+                    if self.sizes.bottom_open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ArrowUp },
+                    true,
+                    cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.sizes.bottom_open = !s.sizes.bottom_open;
+                        s.save_panels();
+                        cx.notify();
+                    }),
+                )
+                .relative()
+                .child(self.part_of("panel", "fold")),
+            );
         // When open, the splitter above draws the edge.
         let mut panel = crate::theme::card()
             .overflow_hidden()
@@ -106,7 +148,10 @@ impl Studio {
             .flex_col()
             .flex_none()
             .when(!self.sizes.bottom_open, |d| d.mt(px(super::layout::SPLIT_W)))
-            .child(header);
+            .child(header)
+            .when(self.sizes.bottom_open, |d| {
+                d.children(below.map(|tools| div().flex().flex_none().justify_end().px_2().pt_1().child(tools)))
+            });
         if self.sizes.bottom_open {
             let body = match self.bottom {
                 BottomTab::Output => self.output(cx).into_any_element(),
@@ -116,16 +161,26 @@ impl Studio {
                         empty_state(crate::icons::Icon::Play, "No results yet", "Press Run Test to run the open flow.")
                             .into_any_element()
                     } else {
-                        div()
+                        let lists = div()
                             .flex()
                             .items_start()
                             .gap_4()
                             .child(div().flex_none().child(self.run_summary()))
-                            .child(div().flex_1().min_w_0().child(self.runs(cx)))
+                            .child(div().flex_1().min_w_0().child(self.runs(cx)));
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(self.last_devices(room - 18., cx))
+                            .child(lists)
                             .into_any_element()
                     }
                 }
             };
+            // Another tab begins at its top, not where the one before was scrolled to.
+            if self.panel_shown.replace(self.bottom) != self.bottom && self.bottom != BottomTab::Output {
+                self.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
             if self.bottom == BottomTab::Output {
                 // Also after the panel changed size: longer or shorter lines move the end.
                 if self.panel_scrolled.take() {
@@ -136,7 +191,7 @@ impl Studio {
                     self.panel_scroll.scroll_to_bottom();
                 }
             }
-            panel = panel.h(px(self.sizes.bottom)).child(
+            panel = panel.h(px(self.bottom_h.get())).child(
                 div()
                     .id("bottom-body")
                     .track_scroll(&self.panel_scroll)
@@ -267,12 +322,16 @@ impl Studio {
             )
     }
 
-    /// A device's name, or its id when it is not connected any more.
-    fn device_name(&self, id: &orbit_core::DeviceId) -> String {
-        self.devices.iter().find(|d| d.info.id == *id).map_or_else(|| id.to_string(), |d| d.info.name.clone())
+    /// A device's name, also when it was turned off after the last run; its id when it never had one.
+    pub(super) fn device_name(&self, id: &orbit_core::DeviceId) -> String {
+        self.devices.iter().find(|d| d.info.id == *id).map_or_else(
+            || self.last_run.names.get(id).cloned().unwrap_or_else(|| id.to_string()),
+            |d| d.info.name.clone(),
+        )
     }
 
     fn output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(self.panel_w.get());
         let mut col = div().flex().flex_col().font_family(mono()).text_xs();
         if self.log.is_empty() {
             return col.child(div().text_color(c(FAINT)).child("Messages and run progress appear here."));
@@ -281,23 +340,39 @@ impl Studio {
         let start = self.log.len().saturating_sub(300);
         for (i, line) in self.log.iter().enumerate().skip(start) {
             let secs = line.at.as_secs();
+            // In a narrow panel "Show in folder" goes under its line.
+            let under = width > 0. && width < 480.;
             let content = div()
                 .flex()
                 .gap_3()
                 .py(px(1.))
                 .child(div().flex_none().text_color(c(FAINT)).child(format!("{:02}:{:02}", secs / 60, secs % 60)))
-                .child(div().flex_1().min_w_0().text_color(c(line.color)).child(message(i, line, cx)))
-                .children(line.files.first().map(|(_, file)| {
-                    let file = file.clone();
+                .child(
                     div()
-                        .id(("show-saved", i))
-                        .flex_none()
-                        .cursor_pointer()
-                        .text_color(c(FAINT))
-                        .hover(|s| s.text_color(c(TEXT)))
-                        .child("Show in folder")
-                        .on_click(move |_, _, cx| cx.reveal_path(&file))
-                }));
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .when(under, |d| d.flex_col())
+                        .when(!under, |d| d.gap_3())
+                        .child(
+                            div()
+                                .when(!under, |d| d.flex_1())
+                                .min_w_0()
+                                .text_color(c(line.color))
+                                .child(message(i, line, cx)),
+                        )
+                        .children(line.files.first().map(|(_, file)| {
+                            let file = file.clone();
+                            div()
+                                .id(("show-saved", i))
+                                .flex_none()
+                                .cursor_pointer()
+                                .text_color(c(FAINT))
+                                .hover(|s| s.text_color(c(TEXT)))
+                                .child("Show in folder")
+                                .on_click(move |_, _, cx| cx.reveal_path(&file))
+                        })),
+                );
             col = col.child(self.row(i, content, cx));
         }
         col
