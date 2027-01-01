@@ -621,7 +621,7 @@ async fn uses_a_device_beside_others(s: &WeakEntity<Studio>, cx: &mut AsyncApp, 
         bad.push("a small window");
     }
     // Opened again there, the Inspector takes a part of that little room.
-    if let Some(before) = resize(cx, size(px(760.), px(480.))) {
+    if let Some(before) = resize(cx, size(px(760.), px(480.))).await {
         sleep(cx, 400).await;
         let open = press(s, cx, "mode-inspect").await && s.update(cx, |s, _| s.inspector_open()).unwrap_or(false);
         draw(cx);
@@ -629,7 +629,7 @@ async fn uses_a_device_beside_others(s: &WeakEntity<Studio>, cx: &mut AsyncApp, 
             bad.push("the Inspector in a small window");
         }
         picture(s, cx, "7-side-by-side-inspector-small").await;
-        let _ = resize(cx, before);
+        let _ = resize(cx, before).await;
         sleep(cx, 400).await;
     }
     let _ = press(s, cx, "mode-interact").await;
@@ -1447,40 +1447,36 @@ async fn a_list_closes_by_its_button(s: &WeakEntity<Studio>, cx: &mut AsyncApp) 
 /// What stands in the place of the picture of an unplugged device fits beside its buttons, in
 /// the smallest window and in a usual one.
 async fn a_lost_device_says_so_in_any_width(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
-    let resize = |cx: &mut AsyncApp, to: Option<gpui::Size<gpui::Pixels>>| {
-        cx.update(|cx| {
-            let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
-            w.update(cx, |_, window, _| {
-                let before = window.viewport_size();
-                if let Some(to) = to {
-                    window.resize(to);
-                }
-                before
-            })
-            .ok()
-        })
-    };
-    let Some(before) = resize(cx, None) else { return false };
     let _ = s.update(cx, |s, cx| s.hold_gone(true, cx));
-    let mut fits = true;
+    let (mut before, mut fits) = (None, true);
     for wide in [760., 1200.] {
-        let _ = resize(cx, Some(size(px(wide), px(700.))));
-        sleep(cx, 400).await;
-        draw(cx);
-        draw(cx);
+        let was = resize(cx, size(px(wide), px(700.))).await;
+        before = before.or(was);
+        // A slow Mac is still giving the window its size after half a second.
+        let (mut ok, mut seen) = (false, None);
+        for _ in 0..20 {
+            sleep(cx, 400).await;
+            draw(cx);
+            draw(cx);
+            seen = s.update(cx, |s, _| (s.screen_bounds(), s.control("screen-says"))).ok();
+            ok = seen.is_some_and(|(room, says)| {
+                says.is_some_and(|b| b.left() >= room.left() && b.right() <= room.right() && b.size.width > px(0.))
+            });
+            if ok {
+                break;
+            }
+        }
         picture(s, cx, &format!("18-lost-{wide}")).await;
-        let seen = s.update(cx, |s, _| (s.screen_bounds(), s.control("screen-says"))).ok();
-        let ok = seen.is_some_and(|(room, says)| {
-            says.is_some_and(|b| b.left() >= room.left() && b.right() <= room.right() && b.size.width > px(0.))
-        });
         if !ok {
             eprintln!("selftest: at {wide} wide the message of a lost device does not fit: {seen:?}");
         }
         fits &= ok;
     }
     let _ = s.update(cx, |s, cx| s.hold_gone(false, cx));
-    let _ = resize(cx, Some(before));
-    settle(s, cx, false).await && fits
+    if let Some(before) = before {
+        let _ = resize(cx, before).await;
+    }
+    settle(s, cx, false).await && fits && before.is_some()
 }
 
 /// Buttons and words that must stay in reach are inside their bars.
@@ -1494,22 +1490,35 @@ fn nothing_cut_off(s: &WeakEntity<Studio>, cx: &mut AsyncApp, place: &str) -> bo
     cut.is_empty()
 }
 
-/// Gives the main window another size; the one before.
-fn resize(cx: &mut AsyncApp, to: gpui::Size<gpui::Pixels>) -> Option<gpui::Size<gpui::Pixels>> {
-    cx.update(|cx| {
-        let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
-        w.update(cx, |_, window, _| {
-            let before = window.viewport_size();
-            window.resize(to);
-            before
+/// Gives the main window another size and waits until it has it (a slow Mac takes over half a
+/// second; on a screen too small for it, it never does); the one before.
+async fn resize(cx: &mut AsyncApp, to: gpui::Size<gpui::Pixels>) -> Option<gpui::Size<gpui::Pixels>> {
+    let size_now = |cx: &mut AsyncApp, to: Option<gpui::Size<gpui::Pixels>>| {
+        cx.update(|cx| {
+            let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
+            w.update(cx, |_, window, _| {
+                let now = window.viewport_size();
+                if let Some(to) = to {
+                    window.resize(to);
+                }
+                now
+            })
+            .ok()
         })
-        .ok()
-    })
+    };
+    let before = size_now(cx, Some(to))?;
+    for _ in 0..50 {
+        sleep(cx, 100).await;
+        if size_now(cx, None).is_some_and(|now| (now.width - to.width).abs() <= px(1.)) {
+            break;
+        }
+    }
+    Some(before)
 }
 
 /// Nothing of what is shown now is cut off in a small window; the window gets its size back.
 async fn whole_in_a_small_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name: &str) -> bool {
-    let Some(before) = resize(cx, size(px(760.), px(480.))) else { return false };
+    let Some(before) = resize(cx, size(px(760.), px(480.))).await else { return false };
     sleep(cx, 400).await;
     draw(cx);
     let mut whole = nothing_cut_off(s, cx, name);
@@ -1520,7 +1529,7 @@ async fn whole_in_a_small_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name
         whole = false;
     }
     picture(s, cx, name).await;
-    let _ = resize(cx, before);
+    let _ = resize(cx, before).await;
     sleep(cx, 400).await;
     whole
 }
@@ -1532,13 +1541,13 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
     let inspector = |cx: &mut AsyncApp| s.update(cx, |s, _| (s.inspector_open(), s.code_gives_way())).ok();
     // A small screen made the window small from the start.
     let roomy = size(px(1360.), px(700.));
-    let Some(before) = resize(cx, roomy) else { return false };
+    let Some(before) = resize(cx, roomy).await else { return false };
     sleep(cx, 400).await;
     let had = s.update(cx, |s, _| s.inspector_open()).unwrap_or(false);
     if !had {
         let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
     }
-    let _ = resize(cx, size(px(760.), px(700.)));
+    let _ = resize(cx, size(px(760.), px(700.))).await;
     sleep(cx, 400).await;
     picture(s, cx, "16-narrow").await;
     // The Inspector gives way; opened again, the code does.
@@ -1549,11 +1558,11 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
     let opened = inspector(cx);
     let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
     // Folded by hand it stays so; have the window fold it once more.
-    let _ = resize(cx, roomy);
+    let _ = resize(cx, roomy).await;
     sleep(cx, 400).await;
     let by_hand = inspector(cx);
     let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
-    let _ = resize(cx, size(px(760.), px(700.)));
+    let _ = resize(cx, size(px(760.), px(700.))).await;
     sleep(cx, 400).await;
     let folded = s.update(cx, |s, _| s.sidebar_folded()).unwrap_or(false);
     for open in [false, true] {
@@ -1584,7 +1593,7 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
     });
     draw(cx);
     let end = s.update(cx, |s, _| s.bar_end()).unwrap_or_default();
-    let _ = resize(cx, roomy);
+    let _ = resize(cx, roomy).await;
     sleep(cx, 400).await;
     // Three buttons and their gaps take 50 px more than the traffic lights.
     let room = px(if cfg!(target_os = "macos") { 12. + 50. } else { 12. + 116. });
@@ -1599,13 +1608,13 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
         eprintln!("selftest: sidebar folded in a narrow window: {folded}, back after it: {back}");
     }
     for wide in [960., 1200., 1440.] {
-        let _ = resize(cx, size(px(wide), px(700.)));
+        let _ = resize(cx, size(px(wide), px(700.))).await;
         sleep(cx, 400).await;
         draw(cx);
         whole &= nothing_cut_off(s, cx, &format!("the tests page with the Inspector at {wide}"));
         picture(s, cx, &format!("16-inspector-{wide}")).await;
     }
-    let _ = resize(cx, before);
+    let _ = resize(cx, before).await;
     sleep(cx, 400).await;
     if !had {
         let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));

@@ -310,7 +310,8 @@ steps:
     for e in std::fs::read_dir(root().join("examples/mock/login-app")).unwrap().flatten() {
         std::fs::copy(e.path(), app.join(e.file_name())).unwrap();
     }
-    let spec = std::fs::read_to_string(app.join("app.yaml")).unwrap();
+    // Git on Windows may check the example out with Windows line ends.
+    let spec = std::fs::read_to_string(app.join("app.yaml")).unwrap().replace("\r\n", "\n");
     let printed: String = [
         "flag-pw-1",
         "shell-pw-2",
