@@ -14,6 +14,8 @@ steps:
   # The About page itself is not read: it never goes idle, so uiautomator cannot dump it.
   - scroll_until: { visible: { text: { regex: "^About " } }, max: 12 }
   - tap: { id: search_action_bar }
+  # The search page opens first: letters typed before its field is there get lost.
+  - wait: { visible: { class: EditText }, timeout: 15s }
   - type: battery
   - assert: { visible: { text: { regex: "(?i)^battery$" } }, timeout: 15s }
   - hide_keyboard

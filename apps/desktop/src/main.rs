@@ -1447,7 +1447,28 @@ async fn a_list_closes_by_its_button(s: &WeakEntity<Studio>, cx: &mut AsyncApp) 
 /// What stands in the place of the picture of an unplugged device fits beside its buttons, in
 /// the smallest window and in a usual one.
 async fn a_lost_device_says_so_in_any_width(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
-    let _ = s.update(cx, |s, cx| s.hold_gone(true, cx));
+    let _ = s.update(cx, |s, cx| s.refresh(cx));
+    // The screen being read would take the place of the message when it arrives.
+    let mut held = false;
+    for _ in 0..100 {
+        held = s
+            .update(cx, |s, cx| {
+                let free = s.ready();
+                if free {
+                    s.hold_gone(true, cx);
+                }
+                free
+            })
+            .unwrap_or(false);
+        if held {
+            break;
+        }
+        sleep(cx, 100).await;
+    }
+    if !held {
+        eprintln!("selftest: the screen was still being read after 10 s");
+        return false;
+    }
     let (mut before, mut fits) = (None, true);
     for wide in [760., 1200.] {
         let was = resize(cx, size(px(wide), px(700.))).await;
