@@ -710,7 +710,8 @@ impl Driver for IosDriver {
         if self.device().is_some() {
             return self.helper("stop_app", &format!("/terminate?app={}", http::enc(app)), LONG).await.map(|_| ());
         }
-        match self.simctl("stop_app", &["terminate", self.udid(), app], SHORT).await {
+        // As long as a launch may take: on a busy Mac (GitHub's) this took over 15 s.
+        match self.simctl("stop_app", &["terminate", self.udid(), app], LONG).await {
             Ok(_) => Ok(()),
             // Not running is the state we wanted.
             Err(DriverError::Command { detail, .. }) if detail.contains("found nothing to terminate") => Ok(()),
