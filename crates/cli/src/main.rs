@@ -6,6 +6,7 @@
 mod bench;
 mod devices;
 mod ios_setup;
+mod power;
 mod run;
 mod ui;
 
@@ -45,7 +46,8 @@ enum Command {
     },
     /// Run flows on devices (or a simulated app with --mock).
     Run(Box<run::RunArgs>),
-    /// List connected devices.
+    /// List connected devices; start simulators and emulators, or turn them off.
+    #[command(args_conflicts_with_subcommands = true)]
     Devices {
         /// Print one JSON object per device.
         #[arg(long)]
@@ -53,6 +55,11 @@ enum Command {
         /// Also check battery, screen and lock state.
         #[arg(long)]
         health: bool,
+        /// Also the simulators and emulators that are off.
+        #[arg(long)]
+        all: bool,
+        #[command(subcommand)]
+        what: Option<DevicesCommand>,
     },
     /// Check the setup (adb, devices, permissions) and explain how to fix problems.
     Doctor,
@@ -92,6 +99,25 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum DevicesCommand {
+    /// Start simulators or emulators, one after the other. They stay on.
+    Start {
+        /// Names or ids, as `orbit devices --all` lists them.
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// With a window (default: without one, which uses less memory).
+        #[arg(long)]
+        window: bool,
+    },
+    /// Turn simulators or emulators off.
+    Stop {
+        /// Names or ids, as `orbit devices` lists them.
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let ui = Ui::detect();
@@ -112,10 +138,16 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 fn run(cli: Cli, ui: Ui) -> anyhow::Result<u8> {
     match cli.command {
         Command::Run(args) => {
-            let line = std::env::args().collect::<Vec<_>>().join(" ");
+            let line = orbit_core::secrets::hide_in_command(&std::env::args().collect::<Vec<_>>());
             runtime()?.block_on(run::run(*args, ui, line))
         }
-        Command::Devices { json, health } => runtime()?.block_on(devices::devices(json, health, ui)),
+        Command::Devices { json, health, all, what } => runtime()?.block_on(async {
+            match what {
+                None => devices::devices(json, health, all, ui).await,
+                Some(DevicesCommand::Start { names, window }) => Ok(power::start(&names, window, ui).await),
+                Some(DevicesCommand::Stop { names }) => Ok(power::stop(&names, ui).await),
+            }
+        }),
         Command::Doctor => runtime()?.block_on(devices::doctor(ui)),
         Command::Bench(args) => runtime()?.block_on(bench::bench(*args, ui)),
         Command::Inspect { device, mock, json, all, missing_labels } => {

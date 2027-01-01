@@ -8,24 +8,38 @@ use std::time::{Duration, Instant};
 
 use gpui::{ClickEvent, Context, FontWeight, ImageSource, RenderImage, Window, div, img, prelude::*, px};
 use orbit_core::{DeviceId, StepStatus};
-use orbit_scheduler::{DeviceSlot, Strategy};
+use orbit_scheduler::DeviceSlot;
 
-use super::{Studio, hash_bytes};
+use super::{Mode, Studio, Where, hash_bytes};
 use crate::icons::Icon;
 use crate::theme::{
-    ACCENT, ACCENT_FILL, CARD, FAIL, FAINT, HOVER, Kind, LINE, MUTED, ON_ACCENT, SELECTED, TEXT, alpha, button,
+    ACCENT, ACCENT_FILL, CARD, FAIL, FAINT, HOVER, Kind, LINE, MUTED, ON_ACCENT, SELECTED, TEXT, WARN, alpha,
     button_icon, c, dot, fixed, flow_color, icon_button, section_title,
 };
+
+/// The lines over and under a device's screen.
+const NAME_H: f32 = 34.;
+const WORDS_H: f32 = 46.;
+/// The choices beside the screens.
+const PANEL_W: f32 = 230.;
+/// Around a screen, where the live one has its frame.
+const AROUND: f32 = 12.;
 
 #[derive(Default)]
 pub(super) struct Side {
     pub open: bool,
+    /// The open test's code with every device's times, instead of their screens.
+    pub code: bool,
     /// Share the chosen flows out between the devices instead of running all on each.
     pub split: bool,
     /// The flows to run; empty: the open one.
     pub chosen: BTreeSet<PathBuf>,
+    /// What those files say about devices.
+    pub says: Vec<(PathBuf, orbit_flow::RunOn)>,
     /// The newest picture per device (the selected one's is `Studio::image`).
-    pictures: HashMap<DeviceId, (Arc<RenderImage>, u64)>,
+    pub pictures: HashMap<DeviceId, (Arc<RenderImage>, u64)>,
+    /// The mode to go back to when the screens close: there, a click only uses the device.
+    before: Option<Mode>,
     /// Picture loops of an earlier round stop when this changed.
     round: u64,
 }
@@ -36,16 +50,38 @@ impl Studio {
     }
 
     pub fn show_side_by_side(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.side.code = false;
+        self.open_side(on, cx);
+    }
+
+    /// Show several devices for a run that begins. `code`: it is of the open test alone.
+    pub(super) fn show_side_of_run(&mut self, code: bool, cx: &mut Context<Self>) {
+        self.side.code = code;
+        self.open_side(true, cx);
+    }
+
+    fn open_side(&mut self, on: bool, cx: &mut Context<Self>) {
         if on {
             self.close_own_window(cx);
             self.page = super::Page::Explorer;
         }
         self.side.open = on;
+        // The code is not in sight beside the screens: nothing is written there unasked.
+        if on && !self.side.code {
+            if self.mode == Mode::Record {
+                self.side.before = Some(self.mode);
+                self.set_mode(Mode::Interact, cx);
+            }
+        } else if let Some(before) = self.side.before.take()
+            && self.mode == Mode::Interact
+        {
+            self.set_mode(before, cx);
+        }
         self.watch_side(cx);
         cx.notify();
     }
 
-    fn side_devices(&self) -> Vec<&DeviceSlot> {
+    pub(super) fn side_devices(&self) -> Vec<&DeviceSlot> {
         self.devices.iter().filter(|d| d.info.status.is_online()).collect()
     }
 
@@ -53,8 +89,10 @@ impl Studio {
     pub(super) fn watch_side(&mut self, cx: &mut Context<Self>) {
         self.side.round += 1;
         let ids: Vec<DeviceId> = self.side_devices().iter().map(|d| d.info.id.clone()).collect();
+        // The last screen of a device that the run turned off stays beside its times.
+        let stays = |id: &DeviceId| ids.contains(id) || self.last_run.names.contains_key(id);
         let gone: Vec<DeviceId> =
-            self.side.pictures.keys().filter(|id| !self.side.open || !ids.contains(id)).cloned().collect();
+            self.side.pictures.keys().filter(|id| !self.side.open || !stays(id)).cloned().collect();
         for id in gone {
             if let Some((old, _)) = self.side.pictures.remove(&id) {
                 cx.drop_image(old, None);
@@ -115,29 +153,53 @@ impl Studio {
 
     /// Run the chosen flows on the devices shown.
     pub fn run_side(&mut self, cx: &mut Context<Self>) {
+        self.run_side_on(false, cx);
+    }
+
+    /// `all`: on every ready device, whatever is named.
+    pub(super) fn run_side_on(&mut self, all: bool, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = if self.side.chosen.is_empty() {
             vec![self.doc.path().to_path_buf()]
         } else {
             self.side.chosen.iter().cloned().collect()
         };
-        let strategy = if self.side.split { Strategy::Shard } else { Strategy::Replicate };
-        self.start_run(paths, true, strategy, 0, cx);
+        let on = Where::All { split: self.side.split };
+        let on = if all { Ok(on) } else { self.run_where(&paths, on) };
+        self.start_run_on(paths, on, cx);
     }
 
     /// Choose flows for the next run there (self-test).
     pub fn choose_side(&mut self, paths: Vec<PathBuf>, split: bool) {
         self.side.chosen = paths.into_iter().collect();
         self.side.split = split;
+        self.read_side();
     }
 
-    pub(super) fn side_by_side(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// What the chosen files say about devices, for the button.
+    pub(super) fn read_side(&mut self) {
+        self.side.says = self.side.chosen.iter().map(|p| (p.clone(), self.says(p))).collect();
+    }
+
+    /// The view for several devices: the test's code with their times, or their screens.
+    pub(super) fn side_by_side(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.forget_spots();
+        let body = if self.side.code {
+            self.code_beside(window, cx).into_any_element()
+        } else {
+            self.side_screens(window, cx).into_any_element()
+        };
+        div().flex().flex_col().flex_1().min_h_0().min_w_0().child(self.beside_header(window, cx)).child(body)
+    }
+
+    fn side_screens(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let devices = self.side_devices();
         let running = self.run_cancel.is_some();
-        let count = devices.len();
+        let count = self.named_devices().map_or(devices.len(), |(names, _)| names.len());
         let choice = |id: &'static str, title: &'static str, hint: &'static str, split: bool| {
             let on = self.side.split == split;
             div()
                 .id(id)
+                .flex_none()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -151,11 +213,15 @@ impl Studio {
                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                 .child(div().text_xs().text_color(c(MUTED)).child(hint))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.side.split = split;
-                    cx.notify();
+                    if s.fleet.choice.devices.is_empty() {
+                        s.side.split = split;
+                        cx.notify();
+                    } else {
+                        s.set_split(split, cx);
+                    }
                 }))
         };
-        let mut files = div().id("side-files").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+        let mut files = div().flex().flex_col().flex_none();
         for (i, f) in self.files.iter().enumerate() {
             let name = f.strip_prefix(&self.root).unwrap_or(f).display().to_string();
             let open = self.side.chosen.is_empty() && f == self.doc.path();
@@ -197,13 +263,16 @@ impl Studio {
                         if !s.side.chosen.remove(&path) {
                             s.side.chosen.insert(path.clone());
                         }
+                        s.read_side();
                         cx.notify();
                     })),
             );
         }
         let label = format!("Run on {count} device{}", if count == 1 { "" } else { "s" });
         let panel = div()
-            .w(px(230.))
+            .relative()
+            .child(self.room("side"))
+            .w(px(PANEL_W))
             .flex_none()
             .flex()
             .flex_col()
@@ -212,12 +281,29 @@ impl Studio {
             .p_3()
             .border_r_1()
             .border_color(c(LINE))
-            .child(section_title("HOW TO RUN"))
-            .child(choice("same", "Same tests on every device", "Finds problems on one screen or system", false))
-            .child(choice("split", "Split tests between devices", "Finishes many tests sooner", true))
-            .child(section_title("TESTS"))
-            .child(files)
-            .child(if running {
+            // All of it scrolls, so that the button under it is there in a low window too.
+            .child(
+                div()
+                    .id("side-files")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .overflow_y_scroll()
+                    .child(section_title("HOW TO RUN"))
+                    .child(choice(
+                        "same",
+                        "Same tests on every device",
+                        "Finds problems on one screen or system",
+                        false,
+                    ))
+                    .child(choice("split", "Split tests between devices", "Finishes many tests sooner", true))
+                    .child(section_title("TESTS"))
+                    .child(files),
+            )
+            .children(self.run_problem().map(|p| div().text_sm().text_color(c(WARN)).child(p)))
+            .child(div().relative().flex_none().child(self.part_of("side", "run")).child(if running {
                 button_icon(
                     "side-stop",
                     Some(Icon::Stop),
@@ -235,42 +321,64 @@ impl Studio {
                     count > 0,
                     cx.listener(|s, _: &ClickEvent, _, cx| s.run_side(cx)),
                 )
-            });
-        let mut tiles = div().id("tiles").flex().flex_1().min_w_0().min_h_0().gap_3().p_3().overflow_x_scroll();
+            }));
+        let mut tiles =
+            div().id("tiles").flex().flex_1().min_w_0().min_h_0().items_start().gap_3().p_3().overflow_scroll();
         for (i, d) in devices.iter().enumerate() {
             tiles = tiles.child(self.tile(i, d, window, cx));
         }
-        if count == 0 {
+        let ready = devices.len();
+        if ready == 0 {
             tiles =
                 tiles.child(div().text_color(c(MUTED)).child("No device is ready. Connect one, or start a simulator."));
         }
-        div()
+        let tiles = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(self.measure_tiles())
+            .child(self.room("tiles"))
+            .child(tiles);
+        let room = self.page_room(window)
+            - 2. * super::layout::PAD
+            - if self.side_inspects() { self.sizes.props + super::layout::SPLIT_W } else { 0. };
+        let here = div()
             .flex()
             .flex_col()
             .flex_1()
-            .min_h_0()
             .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(38.))
-                    .px_3()
-                    .flex_none()
-                    .bg(c(CARD))
-                    .border_b_1()
-                    .border_color(c(LINE))
-                    .child(div().flex_1().child(format!("{count} device{} ready", if count == 1 { "" } else { "s" })))
-                    .child(button(
-                        "one-device",
-                        "Back to one device",
-                        Kind::Secondary,
-                        true,
-                        cx.listener(|s, _: &ClickEvent, _, cx| s.show_side_by_side(false, cx)),
-                    )),
-            )
-            .child(div().flex().flex_1().min_h_0().child(panel).child(tiles))
+            .min_h_0()
+            .child(tiles)
+            .when(self.type_open, |d| d.child(self.type_field(window, cx)))
+            .when(self.perf_open, |d| d.child(self.perf_strip(room - PANEL_W, cx)));
+        // The elements take the place of the choices where there is no room for both.
+        let choices = !self.side_inspects() || room >= PANEL_W + 340.;
+        div().flex().flex_1().min_h_0().when(choices, |d| d.child(panel)).child(here)
+    }
+
+    /// The elements of the selected device are shown beside all of them.
+    pub(super) fn side_inspects(&self) -> bool {
+        self.side.open && !self.side.code && self.mode == Mode::Inspect && self.sizes.props_open
+    }
+
+    /// Measures the height that the screens have.
+    pub(super) fn measure_tiles(&self) -> impl IntoElement + use<> {
+        let height = std::rc::Rc::clone(&self.tiles_h);
+        gpui::canvas(
+            move |b, window, _| {
+                if height.replace(b.size.height) != b.size.height {
+                    // This frame was laid out for the height before.
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn tile(&self, i: usize, d: &DeviceSlot, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -287,24 +395,16 @@ impl Studio {
         });
         let failed = job.is_some_and(|j| j.failed_step().is_some());
         let done = job.map_or(0, |j| j.steps.iter().filter(|s| s.status == Some(StepStatus::Passed)).count());
-        // The room under the toolbar, the headers and the bottom panel.
-        let bottom = if self.sizes.bottom_open { self.sizes.bottom + super::layout::SPLIT_W } else { 42. };
-        let h = (f32::from(window.viewport_size().height)
-            - crate::window::BAR_H
-            - super::layout::STATUS_H
-            - 2. * super::layout::PAD
-            - 38.
-            - bottom
-            - 24.
-            - 34.
-            - 46.)
-            .max(140.);
-        let aspect = picture.as_ref().map_or(0.46, |p| {
-            let s = p.size(0);
-            i32::from(s.width) as f32 / (i32::from(s.height).max(1)) as f32
-        });
-        let w = h * aspect;
-        let marks = self.pointers.get(id).and_then(|(p, screen)| {
+        // What the row leaves: its padding, the borders and the lines over and under the screen.
+        let h = match f32::from(self.tiles_h.get()) {
+            h if h > 0. => (h - 24. - 2. - NAME_H - WORDS_H - 2. * AROUND).max(80.),
+            _ => 140.,
+        };
+        let own = self.screen_size().filter(|_| selected).map(|(w, h)| w / h.max(1.));
+        let w = h * own.or(picture.as_deref().map(super::beside_view::shape)).unwrap_or(0.46);
+        // A checklist or a message in the place of the picture needs some width.
+        let live_w = if selected && self.showing_setup() { w.max(300.) } else { w } + 2. * AROUND;
+        let marks = self.pointers.get(id).filter(|_| !selected).and_then(|(p, screen)| {
             let (frame, screen) = (p.frame(Instant::now())?, (*screen)?);
             window.request_animation_frame();
             let (sx, sy) = (w / screen.width.max(1) as f32, h / screen.height.max(1) as f32);
@@ -324,29 +424,58 @@ impl Studio {
                 .flex()
                 .items_center()
                 .justify_center()
-                .p_3()
+                .p_1()
                 .text_xs()
                 .text_center()
                 .text_color(c(MUTED))
-                .child("No picture yet"),
+                .child(div().w_full().child("No picture yet")),
         };
+        let screen = screen.children(marks.into_iter().flatten());
+        let screen = if selected {
+            // The same live view as for one device: clicks, keys, outlines and menus work there.
+            div()
+                .flex()
+                .h(px(h + 2. * AROUND))
+                .child(div().flex().w(px(live_w)).h_full().child(self.screen(window, cx)))
+                .child(self.device_buttons(window, cx))
+                .into_any_element()
+        } else {
+            let id = id.to_string();
+            let pick = div()
+                .id(("tile-use", i))
+                .m(px(AROUND))
+                .cursor_pointer()
+                .tooltip(crate::theme::tip_text("Click to use this device".into()))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.select_by_id(&id, cx);
+                }))
+                .child(screen);
+            self.spot(format!("tile-use-{i}"), pick).into_any_element()
+        };
+        let wide = if selected { live_w + super::layout::TOOLS_W } else { w + 2. * AROUND };
         let name = d.info.name.clone();
         div()
             .id(("tile", i))
             .flex_none()
-            .w(px(w.max(190.) + 22.))
+            .w(px(wide.max(212.)))
             .flex()
             .flex_col()
             .rounded_xl()
             .bg(c(CARD))
             .border_1()
-            .border_color(if job.is_some_and(|j| j.status.is_none()) { alpha(ACCENT, 0.7) } else { c(LINE) })
+            .border_color(if selected {
+                c(ACCENT)
+            } else if job.is_some_and(|j| j.status.is_none()) {
+                alpha(ACCENT, 0.7)
+            } else {
+                c(LINE)
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(34.))
+                    .h(px(NAME_H))
                     .px_2()
                     .child(dot(color))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
@@ -366,12 +495,15 @@ impl Studio {
                         }),
                     )),
             )
-            .child(div().flex().justify_center().child(screen.children(marks.into_iter().flatten())))
+            .child(div().flex().justify_center().child(screen))
             .child(
                 div()
+                    .relative()
+                    .child(self.part_of("tiles", &format!("words-{i}")))
                     .flex()
                     .flex_col()
-                    .h(px(46.))
+                    .flex_none()
+                    .h(px(WORDS_H))
                     .justify_center()
                     .px_2()
                     .text_xs()

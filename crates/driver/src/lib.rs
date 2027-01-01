@@ -13,12 +13,17 @@
 //! `async-trait` is used because, verified on rustc 1.100 (2026-12-11), a trait with native
 //! `async fn` is still not dyn compatible, and the scheduler holds `Arc<dyn Driver>`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use orbit_core::{DeviceId, DeviceInfo, Hierarchy, Platform, Point};
+
+pub mod in_use;
+pub mod lines;
 
 /// Hardware and navigation keys a flow can press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -194,6 +199,11 @@ pub enum DriverError {
     )]
     AppNotInstalled { device: DeviceId, app: String },
 
+    /// There is nothing to measure. `net`: what the device counted for the app until now, received
+    /// and sent, when that count goes on over a start of the app.
+    #[error("performance failed on {device}: {app} is not running. Start it (a `launch` step) to measure it")]
+    AppNotRunning { device: DeviceId, app: String, net: Option<(u64, u64)> },
+
     #[error("{0}")]
     InvalidInput(String),
 
@@ -266,17 +276,107 @@ fn unsupported(op: &str) -> DriverError {
 /// One reading of an app's work. Counters only grow while the app runs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AppStats {
-    /// CPU time used since the app started, all cores together.
-    pub cpu_time: Duration,
-    /// Memory the system counts against the app, in bytes (Android: PSS; iOS: footprint).
-    pub memory: u64,
+    /// CPU time each process of the app used since it started, all cores together, by process
+    /// id; `None` when it could not be read.
+    pub cpu_time: Option<BTreeMap<u32, Duration>>,
+    /// When `cpu_time` was read, on a steady clock that starts anywhere: the rest of a reading can
+    /// take seconds. `None`: not known.
+    pub cpu_at: Option<Duration>,
+    /// Memory the system counts against the app's processes, in bytes (Android: PSS; iOS:
+    /// footprint).
+    pub memory: Option<u64>,
     /// Bytes received and sent since some point before (per app); `None` when not measurable.
     pub rx: Option<u64>,
     pub tx: Option<u64>,
+    /// The process whose bytes `rx` and `tx` are; `None` when they count on over a restart.
+    pub net_process: Option<u32>,
     /// Frames the app showed recently, when the device can say.
     pub frames: Option<Frames>,
+    /// Who the app has been connected to since the reading before, this device itself left out.
+    /// One that was open for less than a second can be missed. `None`: not measurable.
+    pub servers: Option<BTreeSet<SocketAddr>>,
     /// Why a measure is missing, for the person (one line each).
     pub missing: Vec<String>,
+}
+
+/// How serious the app says a line of its log is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Verbose,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    /// As `logcat` writes it.
+    pub fn letter(self) -> char {
+        match self {
+            LogLevel::Verbose => 'V',
+            LogLevel::Debug => 'D',
+            LogLevel::Info => 'I',
+            LogLevel::Warn => 'W',
+            LogLevel::Error => 'E',
+        }
+    }
+
+    pub fn from_letter(c: char) -> Option<LogLevel> {
+        use LogLevel::*;
+        match c {
+            // Fatal is an error too.
+            'F' => Some(Error),
+            _ => [Verbose, Debug, Info, Warn, Error].into_iter().find(|l| l.letter() == c),
+        }
+    }
+}
+
+/// What an [`AppLog`] tells. Times count from the moment [`Driver::app_log`] was called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppNews {
+    Line(AppLine),
+    /// The app's first screen was shown `took` after it was started.
+    Started {
+        at: Duration,
+        took: Duration,
+    },
+    Ended(AppEnd),
+    /// A part that could not be had, and why.
+    Missing(String),
+}
+
+/// One line the app wrote to the system's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppLine {
+    pub at: Duration,
+    pub level: LogLevel,
+    pub tag: String,
+    /// One line; a message of several lines gives several of these.
+    pub text: String,
+    pub pid: u32,
+}
+
+/// The app ended, and not because it was told to stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppEnd {
+    pub at: Duration,
+    /// It crashed or stopped responding. Else it quit itself, or the system took it.
+    pub crash: bool,
+    /// For the person: `The app crashed: …`.
+    pub how: String,
+    /// Only a process beside the app's main one: the app itself goes on.
+    pub helper: bool,
+}
+
+/// An app's log as it is written. Dropping it ends the program that reads it.
+#[async_trait]
+pub trait AppLog: Send {
+    /// The next news; `None` when the log ended. May be dropped and called again.
+    async fn next(&mut self) -> Option<AppNews>;
+
+    /// What is still under way, and what can only be asked at the end. Takes at most a few
+    /// seconds.
+    async fn finish(self: Box<Self>) -> Vec<AppNews>;
 }
 
 /// When recent frames reached the screen.
@@ -320,6 +420,12 @@ pub trait Driver: Send + Sync {
     /// keep it from ending itself while idle. Does nothing where there is nothing to start.
     async fn warm_up(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Where the processes that use this device note it (see [`in_use`]). `None`: nothing but this
+    /// process can use it, as with a simulated phone.
+    fn in_use_folder(&self) -> Option<PathBuf> {
+        None
     }
 
     /// The current element tree.
@@ -412,6 +518,11 @@ pub trait Driver: Send + Sync {
         Err(unsupported("performance"))
     }
 
+    /// What `app` writes to the system's log from now on, whether it runs already or not.
+    async fn app_log(&self, _app: &str) -> Result<Box<dyn AppLog>> {
+        Err(unsupported("app log"))
+    }
+
     /// A PNG of the screen.
     async fn screenshot(&self) -> Result<Vec<u8>>;
 
@@ -424,6 +535,23 @@ pub trait Driver: Send + Sync {
     /// reports. Defaults to [`Driver::screenshot`].
     async fn preview_frame(&self) -> Result<Frame> {
         Ok(Frame { bytes: self.screenshot().await?, format: FrameFormat::Png })
+    }
+
+    /// Whether taking a [`Driver::preview_frame`] leaves steps alone. When it does not, the
+    /// live screen shows few pictures while a test runs.
+    fn pictures_apart(&self) -> bool {
+        false
+    }
+
+    /// The screen as it is now, small and quick, for the record of a run. Unlike
+    /// [`Driver::preview_frame`] it does not wait for the screen to change.
+    async fn picture(&self) -> Result<Frame> {
+        self.preview_frame().await
+    }
+
+    /// The version of an installed app, as its makers write it; `None` when it cannot be told.
+    async fn app_version(&self, _app: &str) -> Result<Option<String>> {
+        Ok(None)
     }
 
     async fn launch_app(&self, app: &str, options: &LaunchOptions) -> Result<()>;

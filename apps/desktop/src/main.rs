@@ -13,8 +13,10 @@
 
 mod controls;
 mod icons;
+mod pretend;
 mod studio;
 mod theme;
+mod when;
 mod window;
 
 use std::path::PathBuf;
@@ -31,7 +33,7 @@ actions!(orbit, [Quit]);
 
 fn usage() -> ! {
     eprintln!(
-        "usage: orbit-desktop [FLOW.yaml] [--mock APP.yaml]... [--no-android] [--no-ios] [--device ID]... [--selftest | --selftest-android | --selftest-ios --device UDID]"
+        "usage: orbit-desktop [FLOW.yaml] [--mock APP.yaml]... [--no-android] [--no-ios] [--device ID]... [--selftest [--only NAME,...] | --selftest-android | --selftest-ios --device UDID | --selftest-power --device UDID]"
     );
     std::process::exit(2);
 }
@@ -59,10 +61,35 @@ fn parse_args() -> Options {
                 o.selftest = true;
                 o.selftest_ios = true;
             }
+            "--selftest-power" => {
+                o.selftest = true;
+                o.selftest_ios = true;
+                o.selftest_power = true;
+            }
             "--selftest" => o.selftest = true,
+            // Some of its checks, by name, for a quick look.
+            "--only" => match args.next() {
+                Some(names) => o.only.extend(names.split(',').map(str::to_string)),
+                None => usage(),
+            },
             #[cfg(feature = "pictures")]
             "--pictures" => match args.next() {
-                Some(dir) => o.pictures = Some(PathBuf::from(dir)),
+                Some(dir) => {
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        eprintln!("cannot make {dir} for the pictures: {e}. Name another folder.");
+                        std::process::exit(2);
+                    }
+                    o.pictures = Some(PathBuf::from(dir));
+                }
+                None => usage(),
+            },
+            // The Analytics page with the saved runs of this project, as pictures.
+            #[cfg(feature = "pictures")]
+            "--pictures-of" => match args.next() {
+                Some(dir) => {
+                    o.selftest = true;
+                    o.pictures_of = Some(PathBuf::from(dir));
+                }
                 None => usage(),
             },
             "--selftest-android" => {
@@ -82,7 +109,7 @@ fn parse_args() -> Options {
     } else if o.selftest_ios {
         // Never pick a simulator by accident: it may be someone's own.
         if o.sources.only.is_empty() {
-            eprintln!("--selftest-ios needs --device <simulator UDID>");
+            eprintln!("--selftest-ios and --selftest-power need --device <simulator UDID>");
             std::process::exit(2);
         }
         let only = std::mem::take(&mut o.sources.only);
@@ -98,6 +125,7 @@ fn parse_args() -> Options {
             setup_mock: Some(Arc::default()),
             ..Default::default()
         };
+        o.power = Some(Arc::default());
         o.flow = None;
     }
     o
@@ -148,6 +176,9 @@ fn main() {
         .detach();
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
         let selftest = options.selftest;
+        let power_test = options.selftest_power;
+        #[cfg(feature = "pictures")]
+        let pictures_of = options.pictures_of.clone();
         let device_test = if options.selftest_android {
             Some(DeviceTest::ANDROID)
         } else if options.selftest_ios {
@@ -169,7 +200,12 @@ fn main() {
             if selftest {
                 let entity = handle.update(cx, |_, _, cx| cx.entity().downgrade());
                 if let Ok(entity) = entity {
+                    #[cfg(feature = "pictures")]
+                    if let Some(project) = pictures_of {
+                        std::process::exit(pictures_of_runs(&entity, cx, project).await);
+                    }
                     let code = match device_test {
+                        Some(_) if power_test => run_power_selftest(&entity, cx).await,
                         Some(t) => run_device_selftest(entity.clone(), cx, t).await,
                         None => run_selftest(entity.clone(), cx).await,
                     };
@@ -192,7 +228,11 @@ async fn sleep(cx: &mut AsyncApp, ms: u64) {
 /// Wait until the studio is idle (no device call in flight) and has read the screen.
 async fn settle(s: &WeakEntity<Studio>, cx: &mut AsyncApp, need_tree: bool) -> bool {
     // 60 s: on iOS the first read includes starting the XCTest helper (15–30 s).
-    for _ in 0..1200 {
+    settle_within(s, cx, need_tree, 60).await
+}
+
+async fn settle_within(s: &WeakEntity<Studio>, cx: &mut AsyncApp, need_tree: bool, secs: u32) -> bool {
+    for _ in 0..secs * 20 {
         let ok = s.update(cx, |s, _| !s.is_running() && (!need_tree || s.ready())).unwrap_or(false);
         if ok {
             return true;
@@ -503,6 +543,8 @@ async fn runs_side_by_side(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &std:
         );
     }
     picture(s, cx, "7-side-by-side").await;
+    let whole =
+        whole_in_a_small_window(s, cx, "7-side-by-side-small").await & uses_a_device_beside_others(s, cx, dir).await;
     #[cfg(feature = "pictures")]
     {
         let _ = s.update(cx, |s, cx| {
@@ -519,13 +561,141 @@ async fn runs_side_by_side(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &std:
     }
     let shown = s.update(cx, |s, _| s.is_side_by_side()).unwrap_or(false);
     let _ = s.update(cx, |s, cx| s.show_side_by_side(false, cx));
-    let ok = shown && jobs == [(2, true), (4, true)];
+    let ok = whole && shown && jobs == [(2, true), (4, true)];
     if !ok {
         eprintln!("selftest: side by side: shown {shown}, jobs (split, same) {jobs:?}");
         let why = s.update(cx, |s, _| (s.status.clone(), s.run.report(|id| id.to_string()))).unwrap_or_default();
         eprintln!("selftest: {}\n{}", why.0, why.1);
     }
     ok
+}
+
+/// Beside the others, a device is chosen by a click on its screen, and then used and inspected
+/// there.
+async fn uses_a_device_beside_others(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &std::path::Path) -> bool {
+    let open = dir.join("open-app.yaml");
+    if std::fs::write(&open, "version: 1\napp: com.example.login\nsteps:\n  - launch\n").is_err() {
+        return false;
+    }
+    let _ = s.update(cx, |s, cx| {
+        s.choose_side(vec![open], false);
+        s.run_side(cx);
+    });
+    sleep(cx, 200).await;
+    settle(s, cx, false).await;
+    sleep(cx, 700).await; // every device's picture is taken a few times a second
+    let mut bad: Vec<&str> = Vec::new();
+    let chosen = |s: &WeakEntity<Studio>, cx: &mut AsyncApp| s.update(cx, |s, _| s.chosen_device()).ok().flatten();
+    let first = chosen(s, cx);
+    let other = if first == Some(0) { 1 } else { 0 };
+    if !press(s, cx, &format!("tile-use-{other}")).await || chosen(s, cx) != Some(other) {
+        bad.push("a click on a screen does not choose its device");
+    }
+    if !s.update(cx, |s, _| s.has_picture()).unwrap_or(false) {
+        bad.push("the chosen screen is blank at first");
+    }
+    settle(s, cx, true).await;
+    let _ = press(s, cx, "mode-interact").await;
+    let field = s.update(cx, |s, _| s.find("username")).ok().flatten();
+    match field {
+        Some(at) => {
+            let _ = s.update(cx, |s, cx| s.gesture(at, Gesture::Tap(at), cx));
+            for ch in "beside".chars() {
+                let _ = s.update(cx, |s, cx| s.live_input(&ch.to_string(), Some(ch.to_string()), cx));
+            }
+            if !until(s, cx, |s| s.visible_texts(20).iter().any(|t| t.contains("beside"))).await {
+                bad.push("typing there did not reach the device");
+            }
+            if !press(s, cx, "mode-inspect").await || !s.update(cx, |s, _| s.inspector_open()).unwrap_or(false) {
+                bad.push("no Inspector");
+            }
+            let _ = s.update(cx, |s, cx| s.gesture(at, Gesture::Tap(at), cx));
+            if !s.update(cx, |s, _| s.picked_element().is_some()).unwrap_or(false) {
+                bad.push("nothing is inspected");
+            }
+        }
+        None => bad.push("no field to use on the chosen device"),
+    }
+    picture(s, cx, "7-side-by-side-inspect").await;
+    if !whole_in_a_small_window(s, cx, "7-side-by-side-inspect-small").await {
+        bad.push("a small window");
+    }
+    let _ = press(s, cx, "mode-interact").await;
+    if let Some(first) = first {
+        let _ = s.update(cx, |s, cx| s.select_device(first, cx));
+        settle(s, cx, true).await;
+    }
+    if !bad.is_empty() {
+        eprintln!("selftest: a device beside others: {bad:?}");
+    }
+    bad.is_empty()
+}
+
+/// The open test on two devices: a time per device beside each step, the small screens, the
+/// table under them and the way to the full results.
+async fn times_beside_the_code(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &std::path::Path) -> bool {
+    let mut bad: Vec<String> = Vec::new();
+    let flow = dir.join("beside.yaml");
+    let text = "version: 1\nsteps:\n  - home\n  - assert: { visible: Nowhere, timeout: 300ms }\n  - home\n";
+    if std::fs::write(&flow, text).is_err() {
+        return false;
+    }
+    let back = s.update(cx, |s, _| s.doc.path().to_path_buf()).unwrap_or_default();
+    let _ = s.update(cx, |s, cx| {
+        s.choose_side(Vec::new(), false);
+        s.show_side_by_side(false, cx);
+        s.open_path(flow.clone(), cx);
+        s.run_flow(true, cx);
+    });
+    sleep(cx, 200).await;
+    settle(s, cx, false).await;
+    let beside = s.update(cx, |s, _| s.beside_texts()).unwrap_or_default();
+    let ran = |line: &[String], mark: &str| line.len() == 2 && line.iter().all(|t| t.starts_with(mark));
+    let right = beside.len() == 3
+        && ran(&beside[0], "✓ ")
+        && ran(&beside[1], "✕ ")
+        && beside[2].iter().all(|t| t == "– not run");
+    if !right {
+        bad.push(format!("beside the code: {beside:?}"));
+    }
+    if !until(s, cx, |s| s.devices_in_table() == 2).await {
+        bad.push("the table of devices".into());
+    }
+    let _ = s.update(cx, |s, cx| s.show_results_tab(cx));
+    picture(s, cx, "24-beside").await;
+    if !whole_in_a_small_window(s, cx, "24-beside-small").await {
+        bad.push("a small window".into());
+    }
+    // A step written in between moves the times with their steps.
+    let _ = s.update(cx, |s, cx| {
+        s.write_code(
+            "version: 1\nsteps:\n  - home\n  - back\n  - assert: { visible: Nowhere, timeout: 300ms }\n  - home\n",
+            cx,
+        );
+    });
+    let moved = s.update(cx, |s, _| s.beside_texts()).unwrap_or_default();
+    if moved.len() != 4 || !moved[1].is_empty() || !ran(&moved[2], "✕ ") {
+        bad.push(format!("after a new step: {moved:?}"));
+    }
+    if !press(s, cx, "side-screens").await || s.update(cx, |s, _| s.shows_code_beside()).unwrap_or(true) {
+        bad.push("the screens".into());
+    }
+    if !press(s, cx, "side-code").await || !s.update(cx, |s, _| s.shows_code_beside()).unwrap_or(false) {
+        bad.push("back to the code".into());
+    }
+    if !press(s, cx, "side-results").await
+        || !until(s, cx, |s| s.page() == studio::Page::Results && s.open_run_devices() == 2).await
+    {
+        bad.push("open full results".into());
+    }
+    let _ = s.update(cx, |s, cx| {
+        s.show_side_by_side(false, cx);
+        s.open_path(back, cx);
+    });
+    if !bad.is_empty() {
+        eprintln!("selftest: times beside the code: {bad:?}");
+    }
+    bad.is_empty()
 }
 
 /// The clipboard's text once it is the expected one, or what it holds after 2 s: a Wayland
@@ -704,11 +874,12 @@ async fn shows_performance(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
         }
     }
     picture(s, cx, "6i-performance-run").await;
+    let whole = whole_in_a_small_window(s, cx, "6i-performance-small").await;
     let _ = s.update(cx, |s, cx| s.toggle_perf(cx));
     if !(read && found) {
         eprintln!("selftest: performance: read {read}, run measured {found}");
     }
-    read && found
+    read && found && whole
 }
 
 /// Device actions from the menu beside the picture: steps in Record, done at once in Interact.
@@ -759,19 +930,8 @@ async fn uses_device_actions(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool 
 async fn copies_a_device_id(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
     let before = cx.update(|cx| cx.read_from_clipboard());
     let _ = s.update(cx, |s, cx| s.go(studio::Page::Devices, cx));
-    draw(cx);
-    cx.update(|cx| {
-        let Some(w) = cx.windows().into_iter().min_by_key(|w| w.window_id()) else { return };
-        let _ = w.update(cx, |_, window, cx| {
-            // The first row; the button is left of Use and Inspect.
-            let right = window.viewport_size().width - px(8. + 1. + 24. + 1. + 16.);
-            for y in [200., 215., 230.] {
-                for back in (130..250).step_by(10) {
-                    click(window, gpui::point(right - px(back as f32), px(y)), cx);
-                }
-            }
-        });
-    });
+    until(s, cx, |s| s.devices_settled()).await;
+    let pressed = press(s, cx, "copy:mock-1").await;
     let text = copied_text(cx, |t| t == "mock-1").await;
     if let Some(b) = before {
         cx.update(|cx| cx.write_to_clipboard(b));
@@ -780,7 +940,295 @@ async fn copies_a_device_id(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
     if text != "mock-1" {
         eprintln!("selftest: the copy button of the first device gave {text:?}");
     }
-    text == "mock-1"
+    pressed && text == "mock-1"
+}
+
+/// Click a control of the Devices page where it was drawn, scrolled into view first.
+async fn press(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name: &str) -> bool {
+    for _ in 0..12 {
+        draw(cx);
+        let Some(at) = s.update(cx, |s, _| s.control(name)).ok().flatten() else { break };
+        let done = cx.update(|cx| {
+            let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
+            w.update(cx, |_, window, cx| {
+                let (y, high) = (at.center().y, window.viewport_size().height);
+                // Below the title bar, above the status line.
+                if y > px(70.) && y < high - px(60.) {
+                    click(window, at.center(), cx);
+                    return None;
+                }
+                Some(y - high / 2.)
+            })
+            .ok()
+        });
+        match done {
+            Some(None) => return true,
+            Some(Some(by)) => drop(s.update(cx, |s, cx| s.scroll_devices(by, cx))),
+            None => break,
+        }
+    }
+    eprintln!("selftest: {name} is not on the Devices page");
+    false
+}
+
+/// Every control of the Devices page, on simulated devices that can be off.
+async fn uses_the_devices_page(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
+    use orbit_flow::{Order, Window};
+    let Some(fake) = s.update(cx, |s, _| s.options.power.clone()).ok().flatten() else { return false };
+    let mut bad: Vec<String> = Vec::new();
+    macro_rules! check {
+        ($what:expr, $ok:expr) => {
+            if !$ok {
+                bad.push($what.to_string());
+            }
+        };
+    }
+    let chosen = |cx: &mut AsyncApp| s.update(cx, |s, _| s.chosen_devices()).unwrap_or_default();
+    let _ = s.update(cx, |s, cx| s.go(studio::Page::Devices, cx));
+    check!("the list is read", until(s, cx, |s| s.devices_settled()).await);
+
+    check!("tick Pixel_9a", press(s, cx, "tick:Pixel_9a").await);
+    check!("tick Medium_Tablet", press(s, cx, "tick:Medium_Tablet").await);
+    check!("both ticked", chosen(cx).devices == ["Pixel_9a", "Medium_Tablet"]);
+    check!("ticking twice", press(s, cx, "tick:Medium_Tablet").await && chosen(cx).devices == ["Pixel_9a"]);
+    check!("ticking again", press(s, cx, "tick:Medium_Tablet").await && chosen(cx).devices.len() == 2);
+    let title = s.update(cx, |s, _| s.plan_title()).unwrap_or_default();
+    check!(format!("the plan {title:?}"), title == "The same test on 2 devices");
+    picture(s, cx, "20-devices").await;
+
+    check!("start hidden", press(s, cx, "start-hidden:Pixel_9a").await);
+    draw(cx);
+    picture(s, cx, "21-starting").await;
+    check!("the other one waits", !fake.is_on("SIM-17") && press(s, cx, "start-shown:SIM-17").await);
+    check!("started", until(s, cx, |s| s.devices_settled() && s.is_on("Pixel_9a")).await);
+    check!("one at a time", fake.calls() == ["start Pixel_9a hidden"]);
+    check!("no window", until(s, cx, |s| s.is_hidden("Pixel_9a")).await);
+
+    check!("start shown", press(s, cx, "start-shown:SIM-17").await);
+    check!("cancel", press(s, cx, "cancel:SIM-17").await);
+    check!("cancelled", until(s, cx, |s| s.devices_settled()).await && !fake.is_on("SIM-17"));
+    check!("start again", press(s, cx, "start-shown:SIM-17").await);
+    check!("started again", until(s, cx, |s| s.devices_settled() && s.is_on("SIM-17")).await);
+    draw(cx);
+    picture(s, cx, "22-on").await;
+    // Whatever its buttons are, every row has its state in the same place.
+    let columns: Vec<_> = ["SIM-17", "Pixel_9a", "Medium_Tablet", "mock-1"]
+        .iter()
+        .map(|id| s.update(cx, |s, _| s.control(&format!("state:{id}"))).ok().flatten().map(|b| b.origin.x))
+        .collect();
+    check!(
+        format!("the columns line up {columns:?}"),
+        columns[0].is_some() && columns.iter().all(|x| *x == columns[0])
+    );
+    check!(
+        "show",
+        press(s, cx, "show:SIM-17").await && until(s, cx, |_| fake.calls().contains(&"show SIM-17".into())).await
+    );
+    check!("turn off", press(s, cx, "off:SIM-17").await);
+    check!("turned off", until(s, cx, |s| s.devices_settled() && !s.is_on("SIM-17")).await && !fake.is_on("SIM-17"));
+
+    let _ = s.update(cx, |s, cx| s.restart_with_window("Pixel_9a", cx));
+    check!("restarted", until(s, cx, |s| s.devices_settled() && s.is_on("Pixel_9a") && !s.is_hidden("Pixel_9a")).await);
+    check!("with a window", fake.calls().ends_with(&["stop Pixel_9a".into(), "start Pixel_9a shown".into()]));
+    // The start after it can be stopped: then the device is just off.
+    let _ = s.update(cx, |s, cx| s.restart_with_window("Pixel_9a", cx));
+    check!("restart can be cancelled", press(s, cx, "cancel:Pixel_9a").await);
+    check!("off after that", until(s, cx, |s| s.devices_settled()).await && !fake.is_on("Pixel_9a"));
+    let said = s.update(cx, |s, _| s.status.clone()).unwrap_or_default();
+    check!(format!("said {said:?}"), said.ends_with("is off"));
+    check!("not back in the list", until(s, cx, |s| !s.is_on("Pixel_9a")).await);
+    let _ = s.update(cx, |s, cx| s.start_shown("Pixel_9a", cx));
+    check!("on again", until(s, cx, |s| s.devices_settled() && s.is_on("Pixel_9a")).await);
+
+    check!("one by one", press(s, cx, "one-by-one").await && chosen(cx).order == Some(Order::OneByOne));
+    check!("split", press(s, cx, "split").await);
+    let r = chosen(cx);
+    check!("split is together", r.same_test == Some(false) && r.order == Some(Order::Together));
+    check!("same", press(s, cx, "same").await && chosen(cx).same_test == Some(true));
+    check!("one by one again", press(s, cx, "one-by-one").await && chosen(cx).order == Some(Order::OneByOne));
+    check!("together", press(s, cx, "together").await && chosen(cx).order == Some(Order::Together));
+    check!("with window", press(s, cx, "run-shown").await && chosen(cx).start == Some(Window::Shown));
+    check!("without window", press(s, cx, "run-hidden").await && chosen(cx).start == Some(Window::Hidden));
+    check!("turn off after", press(s, cx, "stop-after").await && chosen(cx).stop_after == Some(true));
+
+    let before = cx.update(|cx| cx.read_from_clipboard());
+    for (kind, has) in [("code-test", "run_on:"), ("code-command", "orbit run "), ("code-file", "version: 1")] {
+        check!(kind, press(s, cx, kind).await && press(s, cx, "code-copy").await);
+        let text = copied_text(cx, |t| t.starts_with(has)).await;
+        check!(format!("{kind} copied {text:?}"), text.starts_with(has) && text.contains("Medium_Tablet"));
+    }
+    if let Some(b) = before {
+        cx.update(|cx| cx.write_to_clipboard(b));
+    }
+    draw(cx);
+    picture(s, cx, "23-code").await;
+    if !bad.is_empty() {
+        eprintln!("selftest: devices page: {bad:?}\n{:?}", fake.calls());
+    }
+    bad.is_empty()
+}
+
+/// Run goes to the ticked devices, one test's own devices win, and the selected one can still be
+/// used alone.
+async fn runs_on_chosen_devices(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &std::path::Path) -> bool {
+    let Some(fake) = s.update(cx, |s, _| s.options.power.clone()).ok().flatten() else { return false };
+    let mut bad: Vec<String> = Vec::new();
+    // Which devices ran, in order, and how it ended.
+    async fn ran(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> (Vec<String>, bool) {
+        sleep(cx, 200).await;
+        until(s, cx, |s| !s.is_running()).await;
+        s.update(cx, |s, _| {
+            let on = s.run.jobs.iter().map(|j| j.device.to_string()).collect();
+            (on, s.run_result == Some(FlowStatus::Passed))
+        })
+        .unwrap_or_default()
+    }
+    // A file from another folder waits: its project would change under the run.
+    let away = dir.join("away.yaml");
+    let _ = std::fs::write(&away, "version: 1\nsteps:\n  - home\n");
+    let stayed = s.update(cx, |s, cx| {
+        let was = s.root.clone();
+        s.root = dir.join("project");
+        s.run_flow(false, cx);
+        s.open_file(away, cx);
+        let stayed = s.root == dir.join("project") && s.status.contains("stop it first");
+        s.root = was;
+        stayed
+    });
+    if !stayed.unwrap_or(false) {
+        bad.push("another project was opened during a run".into());
+    }
+    let (mut on, passed) = ran(s, cx).await;
+    on.sort();
+    if !passed || on != ["emulator-5554", "emulator-5556"] {
+        bad.push(format!("ticked, together: {on:?} passed {passed}"));
+    }
+    // Only what this run started is turned off after it.
+    if !fake.is_on("Pixel_9a") || fake.is_on("Medium_Tablet") {
+        bad.push("turn off after".into());
+    }
+    if !s.update(cx, |s, _| s.is_side_by_side()).unwrap_or(false) {
+        bad.push("several at once are not shown side by side".into());
+    }
+    let _ = s.update(cx, |s, cx| {
+        s.show_side_by_side(false, cx);
+        s.go(studio::Page::Devices, cx);
+    });
+    if !press(s, cx, "one-by-one").await {
+        bad.push("one by one".into());
+    }
+    let _ = s.update(cx, |s, cx| {
+        s.go(studio::Page::Explorer, cx);
+        s.run_flow(false, cx);
+    });
+    let (on, passed) = ran(s, cx).await;
+    let steps = s.update(cx, |s, _| s.step_status.iter().all(|x| *x == Some(StepStatus::Passed))).unwrap_or(false);
+    if !passed || on != ["emulator-5554", "emulator-5556"] || !steps {
+        bad.push(format!("one by one: {on:?} passed {passed}, steps shown {steps}"));
+    }
+    // Both columns are there, also for the device that was turned off after its turn.
+    let beside = s.update(cx, |s, _| s.beside_texts()).unwrap_or_default();
+    if beside.is_empty() || beside.iter().any(|l| l.len() != 2 || l.iter().any(|t| !t.starts_with("✓ "))) {
+        bad.push(format!("one by one, beside the code: {beside:?}"));
+    }
+    picture(s, cx, "24-one-by-one").await;
+    let _ = s.update(cx, |s, cx| s.show_side_by_side(false, cx));
+    // A test that names its device runs there, whatever is ticked.
+    let own = dir.join("own-device.yaml");
+    let text = "version: 1\nrun_on:\n  devices: [mock-1]\nsteps:\n  - home\n";
+    let _ = std::fs::write(&own, text);
+    let back = s.update(cx, |s, _| s.doc.path().to_path_buf()).unwrap_or_default();
+    let _ = s.update(cx, |s, cx| {
+        s.select_by_id("emulator-5554", cx);
+        s.open_path(own.clone(), cx);
+        s.run_flow(false, cx);
+    });
+    let naming = s.update(cx, |s, _| s.naming_tests()).unwrap_or_default();
+    if naming != ["own-device.yaml"] {
+        bad.push(format!("the tests that name devices: {naming:?}"));
+    }
+    let (on, passed) = ran(s, cx).await;
+    if !passed || on != ["mock-1"] {
+        bad.push(format!("the test names its device: {on:?} passed {passed}"));
+    }
+    let _ = s.update(cx, |s, cx| {
+        s.select_by_id("emulator-5554", cx);
+        s.run_selected(cx);
+    });
+    let (on, passed) = ran(s, cx).await;
+    if !passed || on != ["emulator-5554"] {
+        bad.push(format!("only the selected one: {on:?} passed {passed}"));
+    }
+    // A device that is not there is said by name, and nothing runs.
+    let _ = std::fs::write(&own, text.replace("mock-1", "Nowhere"));
+    let _ = s.update(cx, |s, cx| {
+        s.open_path(back.clone(), cx);
+        s.open_path(own, cx);
+        s.run_flow(false, cx);
+    });
+    let _ = ran(s, cx).await;
+    let said = s.update(cx, |s, _| s.status.clone()).unwrap_or_default();
+    if !said.starts_with("could not run: ") || !said.contains("Nowhere") {
+        bad.push(format!("a device that is not there: {said:?}"));
+    }
+    // What cannot work is said before Run is pressed.
+    let turns = dir.join("in-turn.yaml");
+    let _ = std::fs::write(&turns, "version: 1\nrun_on:\n  order: one-by-one\nsteps:\n  - home\n");
+    let problem = s.update(cx, |s, cx| {
+        s.open_path(turns.clone(), cx);
+        // Opening a file shows the editor.
+        s.go(studio::Page::Devices, cx);
+        s.run_problem()
+    });
+    if !matches!(problem, Ok(None)) {
+        bad.push(format!("a problem where there is none: {problem:?}"));
+    }
+    let split = press(s, cx, "split").await;
+    let problem = s.update(cx, |s, _| s.run_problem()).ok().flatten();
+    if !split || !problem.as_ref().is_some_and(|p| p.contains("splitting")) || !press(s, cx, "same").await {
+        bad.push(format!("one by one and split: {problem:?}"));
+    }
+    // A file from another folder does not take the devices of this project along.
+    let elsewhere = dir.join("elsewhere");
+    let other = elsewhere.join("other.yaml");
+    let _ = std::fs::create_dir_all(&elsewhere);
+    let _ = std::fs::write(&other, "version: 1\nsteps:\n  - home\n");
+    let kept = s.update(cx, |s, cx| {
+        let was = (s.root.clone(), s.chosen_devices());
+        s.root = dir.join("project");
+        s.open_file(other, cx);
+        let kept = (s.root == elsewhere, s.chosen_devices().devices);
+        s.root = was.0;
+        s.restore_choice(was.1);
+        kept
+    });
+    if !matches!(&kept, Ok((true, d)) if d.is_empty()) {
+        bad.push(format!("another project keeps the devices: {kept:?}"));
+    }
+    // As it was: nothing ticked, everything off.
+    let _ = s.update(cx, |s, cx| {
+        s.open_path(back, cx);
+        s.go(studio::Page::Devices, cx);
+    });
+    until(s, cx, |s| s.devices_settled()).await;
+    for name in ["together", "tick:Pixel_9a", "tick:Medium_Tablet", "off:Pixel_9a"] {
+        if !press(s, cx, name).await {
+            bad.push(name.into());
+        }
+    }
+    until(s, cx, |s| s.devices_settled() && !s.is_on("Pixel_9a")).await;
+    let _ = s.update(cx, |s, cx| {
+        s.select_by_id("mock-1", cx);
+        s.go(studio::Page::Explorer, cx);
+    });
+    settle(s, cx, true).await;
+    if !fake.slots().is_empty() {
+        bad.push("devices are left on".into());
+    }
+    if !bad.is_empty() {
+        eprintln!("selftest: chosen devices: {bad:?}\n{:?}\n{said}", fake.calls());
+    }
+    bad.is_empty()
 }
 
 /// Two actions recorded into an example must both land in one copy; the example is untouched.
@@ -817,6 +1265,7 @@ async fn opens_every_page(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
     for (page, id, name) in [
         (Page::Overview, "go-overview", "10-overview"),
         (Page::Devices, "go-devices", "11-devices"),
+        (Page::Results, "go-results", "11-results"),
         (Page::Settings, "go-settings", "12-settings"),
         (Page::Explorer, "go-tests", "13-tests-folded"),
     ] {
@@ -830,6 +1279,7 @@ async fn opens_every_page(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
                     "go-overview" => px(63.),
                     "go-tests" => px(94.),
                     "go-devices" => px(125.),
+                    "go-results" => px(156.),
                     // Settings, above the row that folds the side bar.
                     _ => h - px(26. + 4. + 15. + 29.),
                 };
@@ -938,6 +1388,7 @@ async fn settings_apply(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
             (Page::Explorer, "tests"),
             (Page::Overview, "overview"),
             (Page::Devices, "devices"),
+            (Page::Results, "results"),
         ] {
             let _ = s.update(cx, |s, cx| {
                 s.set_look(Look::default(), cx);
@@ -981,6 +1432,85 @@ async fn a_list_closes_by_its_button(s: &WeakEntity<Studio>, cx: &mut AsyncApp) 
     closed
 }
 
+/// What stands in the place of the picture of an unplugged device fits beside its buttons, in
+/// the smallest window and in a usual one.
+async fn a_lost_device_says_so_in_any_width(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
+    let resize = |cx: &mut AsyncApp, to: Option<gpui::Size<gpui::Pixels>>| {
+        cx.update(|cx| {
+            let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
+            w.update(cx, |_, window, _| {
+                let before = window.viewport_size();
+                if let Some(to) = to {
+                    window.resize(to);
+                }
+                before
+            })
+            .ok()
+        })
+    };
+    let Some(before) = resize(cx, None) else { return false };
+    let _ = s.update(cx, |s, cx| s.hold_gone(true, cx));
+    let mut fits = true;
+    for wide in [760., 1200.] {
+        let _ = resize(cx, Some(size(px(wide), px(700.))));
+        sleep(cx, 400).await;
+        draw(cx);
+        draw(cx);
+        picture(s, cx, &format!("18-lost-{wide}")).await;
+        let seen = s.update(cx, |s, _| (s.screen_bounds(), s.control("screen-says"))).ok();
+        let ok = seen.is_some_and(|(room, says)| {
+            says.is_some_and(|b| b.left() >= room.left() && b.right() <= room.right() && b.size.width > px(0.))
+        });
+        if !ok {
+            eprintln!("selftest: at {wide} wide the message of a lost device does not fit: {seen:?}");
+        }
+        fits &= ok;
+    }
+    let _ = s.update(cx, |s, cx| s.hold_gone(false, cx));
+    let _ = resize(cx, Some(before));
+    settle(s, cx, false).await && fits
+}
+
+/// Buttons and words that must stay in reach are inside their bars.
+fn nothing_cut_off(s: &WeakEntity<Studio>, cx: &mut AsyncApp, place: &str) -> bool {
+    let _ = s.update(cx, |s, _| s.look_again());
+    draw(cx);
+    let cut = s.update(cx, |s, _| s.cut_off()).unwrap_or_default();
+    for one in &cut {
+        eprintln!("selftest: cut off on {place}: {one}");
+    }
+    cut.is_empty()
+}
+
+/// Nothing of what is shown now is cut off in a small window; the window gets its size back.
+async fn whole_in_a_small_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp, name: &str) -> bool {
+    let resize = |cx: &mut AsyncApp, to: gpui::Size<gpui::Pixels>| {
+        cx.update(|cx| {
+            let w = cx.windows().into_iter().min_by_key(|w| w.window_id())?;
+            w.update(cx, |_, window, _| {
+                let before = window.viewport_size();
+                window.resize(to);
+                before
+            })
+            .ok()
+        })
+    };
+    let Some(before) = resize(cx, size(px(760.), px(480.))) else { return false };
+    sleep(cx, 400).await;
+    draw(cx);
+    let mut whole = nothing_cut_off(s, cx, name);
+    // Three lines of the test stay in sight.
+    let lines = s.update(cx, |s, _| s.code_lines_in_sight()).unwrap_or(0.);
+    if lines < 3. {
+        eprintln!("selftest: only {lines:.1} lines of code in sight on {name}");
+        whole = false;
+    }
+    picture(s, cx, name).await;
+    let _ = resize(cx, before);
+    sleep(cx, 400).await;
+    whole
+}
+
 /// The title bar fits in the smallest window, with room for the buttons of Windows and Linux.
 async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> bool {
     let resize = |cx: &mut AsyncApp, to: gpui::Size<gpui::Pixels>| {
@@ -994,9 +1524,30 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
             .ok()
         })
     };
+    let props = orbit_studio::panels::Split::Props;
+    let mut whole = true;
+    let inspector = |cx: &mut AsyncApp| s.update(cx, |s, _| (s.inspector_open(), s.code_gives_way())).ok();
+    let had = s.update(cx, |s, _| s.inspector_open()).unwrap_or(false);
+    if !had {
+        let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
+    }
     let Some(before) = resize(cx, size(px(760.), px(700.))) else { return false };
     sleep(cx, 400).await;
     picture(s, cx, "16-narrow").await;
+    // The Inspector gives way; opened again, the code does.
+    let small = inspector(cx);
+    let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
+    whole &= nothing_cut_off(s, cx, "the Inspector at 760");
+    picture(s, cx, "16-narrow-inspector").await;
+    let opened = inspector(cx);
+    let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
+    // Folded by hand it stays so; have the window fold it once more.
+    let _ = resize(cx, before);
+    sleep(cx, 400).await;
+    let by_hand = inspector(cx);
+    let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
+    let _ = resize(cx, size(px(760.), px(700.)));
+    sleep(cx, 400).await;
     let folded = s.update(cx, |s, _| s.sidebar_folded()).unwrap_or(false);
     for open in [false, true] {
         use studio::Page;
@@ -1006,6 +1557,7 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
         for (page, name) in [
             (Page::Explorer, "tests"),
             (Page::Devices, "devices"),
+            (Page::Results, "results"),
             (Page::Overview, "overview"),
             (Page::Settings, "settings"),
         ] {
@@ -1013,7 +1565,7 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
             sleep(cx, 80).await;
             // Twice: the first frame measures, the second is laid out with it.
             draw(cx);
-            draw(cx);
+            whole &= nothing_cut_off(s, cx, &format!("{name} at 760, sidebar open: {open}"));
             picture(s, cx, &format!("17-narrow-{name}{}", if open { "-open" } else { "" })).await;
         }
     }
@@ -1030,10 +1582,29 @@ async fn the_bar_fits_a_narrow_window(s: &WeakEntity<Studio>, cx: &mut AsyncApp)
     // Three buttons and their gaps take 50 px more than the traffic lights.
     let room = px(if cfg!(target_os = "macos") { 12. + 50. } else { 12. + 116. });
     let back = s.update(cx, |s, _| !s.sidebar_folded()).unwrap_or(false);
+    let wide = inspector(cx);
+    let told = [small, opened, by_hand, wide];
+    let gives_way = told == [(false, false), (true, true), (false, false), (true, false)].map(Some);
+    if !gives_way {
+        eprintln!("selftest: the Inspector (open, instead of the code) narrow, opened, by hand, wide: {told:?}");
+    }
     if !folded || !back {
         eprintln!("selftest: sidebar folded in a narrow window: {folded}, back after it: {back}");
     }
-    let ok = folded && back && width.is_some_and(|w| w < px(800.) && end > px(0.) && end + room <= w);
+    for wide in [960., 1200., 1440.] {
+        let _ = resize(cx, size(px(wide), px(700.)));
+        sleep(cx, 400).await;
+        draw(cx);
+        whole &= nothing_cut_off(s, cx, &format!("the tests page with the Inspector at {wide}"));
+        picture(s, cx, &format!("16-inspector-{wide}")).await;
+    }
+    let _ = resize(cx, before);
+    sleep(cx, 400).await;
+    if !had {
+        let _ = s.update(cx, |s, cx| s.toggle_panel(props, cx));
+    }
+    let ok =
+        whole && gives_way && folded && back && width.is_some_and(|w| w < px(800.) && end > px(0.) && end + room <= w);
     if !ok {
         eprintln!("selftest: the title bar ends at {end:?} in a window {width:?} wide");
     }
@@ -1071,11 +1642,389 @@ async fn clicks_land_after_a_font_change(s: &WeakEntity<Studio>, cx: &mut AsyncA
     at == (4, 4)
 }
 
+/// Runs are kept while the switch is on. When it is off, only the last one is there.
+async fn saves_runs(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &std::path::Path) -> bool {
+    let project = dir.join("saved-project");
+    let flow = project.join("sign-in.yaml");
+    let text = "version: 1\nname: Sign in\napp: com.example.login\nenv:\n  PASSWORD: hunter-two\nsteps:\n  - launch\n  - tap: { id: password }\n  - type: ${PASSWORD}\n";
+    if std::fs::create_dir_all(&project).and_then(|()| std::fs::write(&flow, text)).is_err() {
+        return false;
+    }
+    let runs = orbit_studio::runs::folder(&project);
+    let back = s.update(cx, |s, cx| {
+        let back = (s.root.clone(), s.doc.path().to_path_buf());
+        s.root = project.clone();
+        s.open_file(flow, cx);
+        s.film_every_run(true);
+        back
+    });
+    let Ok(back) = back else { return false };
+    let mut seen = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
+    for keep in [true, false, false] {
+        let _ = s.update(cx, |s, cx| {
+            s.set_save_logs(keep, cx);
+            s.run_selected(cx);
+        });
+        sleep(cx, 200).await;
+        settle(s, cx, false).await;
+        let passed = s.update(cx, |s, _| s.run_result == Some(FlowStatus::Passed)).unwrap_or(false);
+        let kept: Vec<bool> = orbit_runlog::list(&runs).iter().map(|r| r.run.keep).collect();
+        let films = project.join("recordings").read_dir().map_or(0, Iterator::count);
+        seen.push((passed, kept, films));
+    }
+    let expected = [(true, vec![true], 0), (true, vec![false, true], 1), (true, vec![false, true], 2)];
+    if seen != expected {
+        bad.push(format!("(passed, kept, videos in recordings): {seen:?}"));
+    }
+    let list = orbit_runlog::list(&runs);
+    let Some(first) = list.last() else {
+        eprintln!("selftest: saved runs: none in {}", runs.display());
+        return false;
+    };
+    match orbit_runlog::open(&first.dir) {
+        Ok(log) => {
+            use orbit_core::RunEvent as E;
+            let whole =
+                first.run.title == "Sign in" && first.run.state == orbit_runlog::State::Done && !log.interrupted;
+            let pictures = log.events.iter().filter_map(|e| match &e.event {
+                E::Screen { picture: Some(p), .. } => Some(first.dir.join(p).exists()),
+                _ => None,
+            });
+            let pictures: Vec<bool> = pictures.collect();
+            let film = log.events.iter().any(
+                |e| matches!(&e.event, E::Artifact { kind, path, .. } if kind == "video" && first.dir.join(path).exists()),
+            );
+            if !whole || pictures.len() < 3 || pictures.contains(&false) || !film {
+                bad.push(format!("the saved run: whole {whole}, pictures {pictures:?}, video {film}"));
+            }
+        }
+        Err(e) => bad.push(e.to_string()),
+    }
+    for file in ["run.json", "events.jsonl", "report.json", "junit.xml", "report.html"] {
+        match std::fs::read_to_string(first.dir.join(file)) {
+            Ok(t) if t.contains("hunter-two") => bad.push(format!("the password is in {file}")),
+            Ok(_) => {}
+            Err(e) => bad.push(format!("{file}: {e}")),
+        }
+    }
+    if !uses_the_results_page(s, cx, dir).await {
+        bad.push("the Analytics page".into());
+    }
+    #[cfg(feature = "pictures")]
+    {
+        let _ = s.update(cx, |s, cx| {
+            s.go(studio::Page::Settings, cx);
+            s.show_section(studio::settings::Section::Runs, cx);
+        });
+        picture(s, cx, "20-settings-runs").await;
+        let _ = s.update(cx, |s, cx| s.go(studio::Page::Explorer, cx));
+    }
+    let _ = s.update(cx, |s, cx| {
+        s.film_every_run(false);
+        s.set_save_logs(true, cx);
+        s.open_path(back.1, cx);
+        s.root = back.0;
+    });
+    if !bad.is_empty() {
+        let said = s.update(cx, |s, _| s.status.clone()).unwrap_or_default();
+        eprintln!("selftest: saved runs: {bad:?}\n{said}");
+    }
+    bad.is_empty()
+}
+
+/// The mouse goes down at `from`, moves to `to` and is let go there.
+fn drag(cx: &mut AsyncApp, from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>) {
+    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    cx.update(|cx| {
+        let Some(w) = cx.windows().into_iter().min_by_key(|w| w.window_id()) else { return };
+        let _ = w.update(cx, |_, window, cx| {
+            let left = MouseButton::Left;
+            let down = MouseDownEvent { button: left, position: from, click_count: 1, ..Default::default() };
+            window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            let moved = MouseMoveEvent { position: to, pressed_button: Some(left), ..Default::default() };
+            window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+            let up = MouseUpEvent { button: left, position: to, click_count: 1, ..Default::default() };
+            window.dispatch_event(PlatformInput::MouseUp(up), cx);
+        });
+    });
+}
+
+/// The two saved runs on the Analytics page: every tab, the target, the timeline, the elements,
+/// keep, export, delete with Undo, and reading it all again from the disk.
+async fn uses_the_results_page(s: &WeakEntity<Studio>, cx: &mut AsyncApp, dir: &std::path::Path) -> bool {
+    use orbit_studio::results::Tab;
+    let mut bad: Vec<String> = Vec::new();
+    let mut check = |ok: bool, what: &str| {
+        if !ok {
+            bad.push(what.to_string());
+        }
+    };
+    let runs = |s: &Studio| s.shelf().runs().map(|r| r.dir.clone()).collect::<Vec<_>>();
+    let _ = s.update(cx, |s, cx| {
+        s.go(studio::Page::Results, cx);
+        s.look_at_runs(cx);
+    });
+    check(until(s, cx, |s| s.shelf().runs().count() == 2).await, "two runs in the list");
+    // A run that was open before stays on the page until the new one was read.
+    let newest = |s: &Studio| s.open_run().is_some_and(|o| s.shelf().runs().next().is_some_and(|r| r.dir == o.dir));
+    check(until(s, cx, newest).await, "the newest run is shown");
+    let all = s.update(cx, |s, _| runs(s)).unwrap_or_default();
+    for tab in [Tab::Steps, Tab::Readings, Tab::Logs, Tab::Network, Tab::Timeline] {
+        let went = press(s, cx, &format!("tab-{}", tab.label())).await;
+        let here = s.update(cx, |s, _| s.open_run().is_some_and(|o| o.tab() == tab)).unwrap_or(false);
+        check(went && here, tab.label());
+        picture(s, cx, &format!("21-results-{}", tab.label().to_lowercase())).await;
+    }
+    // The app's own log beside Orbit's lines, and its calls.
+    let _ = press(s, cx, "tab-Logs").await;
+    let whose = |s: &Studio| {
+        let lines = s.open_run().map_or(&[][..], |o| &o.log_lines[..]);
+        (lines.iter().filter(|l| l.app).count(), lines.iter().filter(|l| !l.app).count())
+    };
+    check(until(s, cx, |s| whose(s).0 > 0 && whose(s).1 > 0).await, "the app's lines are in the Logs tab");
+    let (app, orbit) = s.update(cx, |s, _| whose(s)).unwrap_or_default();
+    for (show, want) in [("App", (app, 0)), ("Orbit", (0, orbit)), ("All", (app, orbit))] {
+        let went = press(s, cx, &format!("show-{show}")).await;
+        let got = s.update(cx, |s, _| whose(s)).unwrap_or_default();
+        check(went && got == want, &format!("the lines of {show}: {got:?}, not {want:?}"));
+    }
+    let _ = press(s, cx, "only-problems").await;
+    let (a, b) = s.update(cx, |s, _| whose(s)).unwrap_or_default();
+    check(a + b < app + orbit, "only problems");
+    let _ = press(s, cx, "only-problems").await;
+    let _ = press(s, cx, "tab-Network").await;
+    draw(cx);
+    for name in ["net-call-1", "net-server-0"] {
+        check(s.update(cx, |s, _| s.control(name).is_some()).unwrap_or(false), name);
+    }
+    let _ = press(s, cx, "tab-Timeline").await;
+    let went = press(s, cx, "run-call-0").await;
+    let fits = |s: &Studio| s.open_run().is_some_and(|o| o.job().is_some_and(|j| o.at_ms() == j.calls[0].at_ms));
+    check(went && s.update(cx, |s, _| fits(s)).unwrap_or(false), "a click on an API call moves the time");
+    check(s.update(cx, |s, _| s.control("run-crash").is_none()).unwrap_or(false), "no crash where there was none");
+    let went = press(s, cx, "fps-30").await;
+    check(
+        went && s.update(cx, |s, _| s.open_run().and_then(|o| o.target()).is_none()).unwrap_or(false),
+        "no target without frame times",
+    );
+    // Through the timeline with the mouse.
+    let _ = press(s, cx, "tab-Timeline").await;
+    draw(cx);
+    let moment = |s: &Studio| s.open_run().and_then(|o| Some((o.at_ms(), o.job()?.end_ms())));
+    match s.update(cx, |s, _| s.control("lanes")).ok().flatten() {
+        Some(b) => {
+            let y = b.origin.y + px(8.);
+            let at = |part: f32| gpui::point(b.origin.x + b.size.width * part, y);
+            drag(cx, at(0.1), at(0.5));
+            let (now, end) = s.update(cx, |s, _| moment(s)).ok().flatten().unwrap_or_default();
+            check(end > 0 && now.abs_diff(end / 2) <= end / 50 + 1, &format!("dragged to {now} of {end}"));
+            draw(cx);
+            // Let go: the mouse alone changes nothing.
+            drag(cx, gpui::point(px(5.), px(5.)), at(0.9));
+            check(s.update(cx, |s, _| moment(s)).ok().flatten() == Some((now, end)), "the mouse let go");
+        }
+        None => check(false, "the timeline is drawn"),
+    }
+    let _ = press(s, cx, "run-step-1").await;
+    let on = |s: &Studio| s.open_run().and_then(|o| o.step().map(|s| s.path.clone()));
+    let step = s.update(cx, |s, _| on(s)).ok().flatten();
+    check(step.as_deref() == Some("2"), &format!("a click on step 2 showed {step:?}"));
+    let shot = |s: &Studio| s.open_run().and_then(|o| o.shot());
+    let before = s.update(cx, |s, _| shot(s)).ok().flatten();
+    let _ = press(s, cx, "shot-back").await;
+    let after = s.update(cx, |s, _| shot(s)).ok().flatten();
+    check(before.is_some_and(|b| after == b.checked_sub(1)), &format!("a picture back: {before:?}, {after:?}"));
+    let _ = press(s, cx, "shot-next").await;
+    let _ = press(s, cx, "run-inspect").await;
+    // They are read when the page is drawn, and a covered window is not drawn by itself.
+    draw(cx);
+    check(until(s, cx, |s| s.run_elements_shown() > 0).await, "the elements of the picture");
+    let _ = press(s, cx, "run-screen").await;
+    check(s.update(cx, |s, _| s.run_element().is_some()).unwrap_or(false), "a click on the picture finds an element");
+    picture(s, cx, "21-results-elements").await;
+    let _ = press(s, cx, "run-inspect").await;
+    // The newest run was made with the switch off.
+    let kept = |dir: &std::path::Path| orbit_runlog::open(dir).is_ok_and(|l| l.run.keep);
+    let _ = press(s, cx, "run-keep").await;
+    check(all.first().is_some_and(|d| kept(d)), "Keep");
+    // One file with both runs; and a place that cannot be written says so.
+    let zip = dir.join("both.zip");
+    for (to, fine) in [(zip.clone(), true), (dir.join("no-such-folder").join("x.zip"), false)] {
+        let _ = s.update(cx, |s, cx| s.export_runs(all.clone(), to.clone(), false, cx));
+        let done = until(s, cx, |s| !s.exporting()).await;
+        let said = s.update(cx, |s, _| s.status.clone()).unwrap_or_default();
+        check(done && to.exists() == fine && said.starts_with("exported") == fine, &format!("export: {said}"));
+    }
+    // That file opens again: both runs are there already, so nothing is added.
+    let _ = s.update(cx, |s, cx| s.import_runs(zip.clone(), cx));
+    let done = until(s, cx, |s| !s.exporting()).await;
+    let _ = until(s, cx, |s| s.open_run().is_some()).await;
+    check(done && s.update(cx, |s, _| runs(s) == all).unwrap_or(false), "an export opens again");
+    // Play it, hold it, and by hand it stops.
+    let _ = press(s, cx, "tab-Timeline").await;
+    let _ = s.update(cx, |s, cx| s.on_open(cx, |o| o.go_to(0)));
+    let _ = press(s, cx, "run-play").await;
+    let playing = |s: &Studio| s.open_run().is_some_and(|o| o.playing());
+    let at = |s: &Studio| s.open_run().map_or(0, |o| o.at_ms());
+    // The run is short: it is held at once, and the picture is taken after that.
+    check(until(s, cx, |s| at(s) >= 40).await && s.update(cx, |s, _| playing(s)).unwrap_or(false), "it plays");
+    let _ = press(s, cx, "run-play").await;
+    let held = s.update(cx, |s, _| at(s)).unwrap_or_default();
+    sleep(cx, 200).await;
+    check(s.update(cx, |s, _| !playing(s) && at(s) == held).unwrap_or(false), "it is held");
+    picture(s, cx, "21-results-playing").await;
+    let _ = press(s, cx, "shot-play").await;
+    check(until(s, cx, |s| !playing(s) && moment(s).is_some_and(|(at, end)| at == end)).await, "it stops at the end");
+    // From the overview to the report.
+    let _ = s.update(cx, |s, cx| s.go(studio::Page::Overview, cx));
+    draw(cx);
+    picture(s, cx, "21-results-overview").await;
+    let went = press(s, cx, "recent-run-0").await;
+    check(
+        went && s.update(cx, |s, _| s.page() == studio::Page::Results).unwrap_or(false),
+        "a recent run opens its report",
+    );
+    // The older one goes and comes back; then for good.
+    for undo in [true, false] {
+        let _ = press(s, cx, "run-tick-1").await;
+        let _ = press(s, cx, "runs-delete").await;
+        let left = s.update(cx, |s, _| runs(s)).unwrap_or_default();
+        check(left == all[..1.min(all.len())], "the deleted run left the list");
+        check(all.iter().all(|d| d.exists()), "nothing is moved before the time for Undo is over");
+        picture(s, cx, "21-results-undo").await;
+        if undo {
+            let _ = press(s, cx, "runs-undo").await;
+            check(s.update(cx, |s, _| runs(s) == all).unwrap_or(false), "Undo");
+        }
+    }
+    sleep(cx, 10_500).await;
+    check(all.iter().map(|d| d.exists()).eq([true, false]), "the run is gone after the time for Undo");
+    // As after a new start of the app.
+    let _ = s.update(cx, |s, cx| {
+        s.forget_results();
+        s.look_at_runs(cx);
+    });
+    let again = until(s, cx, |s| s.shelf().runs().count() == 1 && s.open_run().is_some()).await;
+    check(again, "the kept run is there after a new start");
+    // The same run, had the app crashed.
+    if let Some(one) = all.first() {
+        let of = |s: &Studio| s.open_run().and_then(|o| o.log.run.jobs.first().map(|j| (j.job, j.device.to_string())));
+        let (job, device) = s.update(cx, |s, _| of(s)).ok().flatten().unwrap_or_default();
+        let events = one.join("events.jsonl");
+        let line = format!(
+            r#"{{"at_ms":700,"event":{{"event":"app_ended","job":{job},"device":"{device}","at_ms":200,"crash":true,"how":"The app crashed: StateError"}}}}"#
+        );
+        let before = std::fs::read_to_string(&events).unwrap_or_default();
+        let _ = std::fs::write(&events, format!("{before}{line}\n"));
+        let _ = s.update(cx, |s, cx| s.look_at_runs(cx));
+        let told = |s: &Studio| s.open_run().is_some_and(|o| o.findings.iter().any(|f| f.text.contains("crashed")));
+        check(until(s, cx, told).await, "a crash is what to look at");
+        let _ = press(s, cx, "tab-Timeline").await;
+        draw(cx);
+        check(s.update(cx, |s, _| s.control("run-crash").is_some()).unwrap_or(false), "a crash is on the timeline");
+        picture(s, cx, "21-results-crash").await;
+        let _ = std::fs::write(&events, before);
+    }
+    // The same run, as while it goes on.
+    if let Some(one) = all.first() {
+        let file = one.join("run.json");
+        let before = std::fs::read_to_string(&file).unwrap_or_default();
+        let lock = std::fs::File::create(one.join(orbit_runlog::LOCK));
+        let locked = lock.as_ref().is_ok_and(|l| l.try_lock().is_ok());
+        let _ = std::fs::write(&file, as_running(&before));
+        let _ = s.update(cx, |s, cx| s.look_at_runs(cx));
+        let on = until(s, cx, |s| s.open_run().is_some_and(|o| o.goes_on())).await;
+        check(locked && on, "a run that goes on is told as running");
+        picture(s, cx, "21-results-running").await;
+        // It ends, and the page sees that by itself.
+        let _ = std::fs::write(&file, before);
+        drop(lock);
+        let _ = std::fs::remove_file(one.join(orbit_runlog::LOCK));
+        check(until(s, cx, |s| s.open_run().is_some_and(|o| !o.goes_on())).await, "the end is seen without a click");
+    }
+    // Someone removes the folder while it is shown.
+    if let Some(one) = all.first() {
+        let _ = std::fs::rename(one, dir.join("taken"));
+        let _ = s.update(cx, |s, cx| s.look_at_runs(cx));
+        check(until(s, cx, |s| s.shelf().runs().count() == 0 && s.open_run().is_none()).await, "a run that is gone");
+        picture(s, cx, "21-results-none").await;
+        let _ = std::fs::rename(dir.join("taken"), one);
+    }
+    let _ = s.update(cx, |s, cx| {
+        s.forget_results();
+        s.go(studio::Page::Explorer, cx);
+    });
+    if !bad.is_empty() {
+        eprintln!("selftest: the Analytics page: {bad:?}");
+    }
+    bad.is_empty()
+}
+
+/// This `run.json`, had the run not ended yet.
+fn as_running(run: &str) -> String {
+    let Ok(mut run) = serde_json::from_str::<serde_json::Value>(run) else { return run.to_string() };
+    run["state"] = "running".into();
+    if let Some(jobs) = run["jobs"].as_array_mut() {
+        jobs.iter_mut().for_each(|j| j["result"] = serde_json::Value::Null);
+    }
+    run.to_string()
+}
+
+/// Pictures of the saved runs of a real project, in three window sizes.
+#[cfg(feature = "pictures")]
+async fn pictures_of_runs(s: &WeakEntity<Studio>, cx: &mut AsyncApp, project: PathBuf) -> i32 {
+    let _ = s.update(cx, |s, cx| {
+        s.root = project;
+        s.go(studio::Page::Results, cx);
+        s.look_at_runs(cx);
+    });
+    if !until(s, cx, |s| s.open_run().is_some()).await {
+        eprintln!("no saved runs there");
+        return 1;
+    }
+    let runs = s.update(cx, |s, _| s.shelf().runs().map(|r| r.dir.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    for (i, dir) in runs.into_iter().enumerate() {
+        let _ = s.update(cx, |s, cx| s.open_results(dir.clone(), cx));
+        let _ = until(s, cx, |s| s.open_run().is_some_and(|o| o.dir == dir)).await;
+        let tabs = s.update(cx, |s, _| s.open_run().map(|o| o.tabs())).ok().flatten().unwrap_or_default();
+        // The simulated phone draws no frames, so only a real run can show that a target counts anew.
+        let frames = |s: &Studio| s.open_run().and_then(|o| o.job()?.slow_frames().ok());
+        if let Some(own) = s.update(cx, |s, _| frames(s)).ok().flatten() {
+            let went = press(s, cx, "fps-30").await;
+            let at_30 = s.update(cx, |s, _| (s.open_run().and_then(|o| o.target()), frames(s))).ok();
+            println!("run {i}: slow frames {own}; at 30 FPS {at_30:?}");
+            if !went || at_30.is_none_or(|(t, _)| t != Some(30)) {
+                eprintln!("run {i}: 30 FPS could not be chosen");
+                return 1;
+            }
+            let _ = press(s, cx, "fps-60").await;
+        }
+        for wide in [1440., 1000., 700.] {
+            cx.update(|cx| {
+                if let Some(w) = cx.windows().into_iter().min_by_key(|w| w.window_id()) {
+                    let _ = w.update(cx, |_, window, _| window.resize(size(px(wide), px(900.))));
+                }
+            });
+            sleep(cx, 500).await;
+            for tab in &tabs {
+                let _ = s.update(cx, |s, cx| s.show_run_tab(*tab, cx));
+                draw(cx);
+                sleep(cx, 300).await;
+                picture(s, cx, &format!("run{i}-{wide}-{}", tab.label().to_lowercase())).await;
+            }
+        }
+    }
+    0
+}
+
 async fn run_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp) -> i32 {
     let dir = std::env::temp_dir().join(format!("orbit-desktop-selftest-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("recorded.yaml");
     let mut log = Vec::new();
+    // Its runs are saved there, not where Orbit was started.
+    let _ = s.update(cx, |s, _| s.root = dir.clone());
     if !settle(&s, cx, true).await {
         eprintln!("selftest: the device screen was never read");
         return 1;
@@ -1095,6 +2044,10 @@ async fn run_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp) -> i32 {
         return 1;
     }
     let _ = s.update(cx, |s, _| s.set_untitled_path(path.clone()));
+    if !s.update(cx, |s, _| s.has_tab(&path)).unwrap_or(false) {
+        eprintln!("selftest: the saved recording has no tab");
+        return 1;
+    }
     // Everything at once, without waiting for the phone: no click may be lost and no letter may
     // arrive before the click on its field.
     for (what, id, text) in
@@ -1164,25 +2117,44 @@ async fn run_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp) -> i32 {
     if !secret_kept_out {
         eprintln!("selftest: live typing was not recorded as expected (`type: demo`, `${{PASSWORD}}`)");
     }
+    let only = s.update(cx, |s, _| s.only()).unwrap_or_default();
+    let wanted = |name: &str| only.is_empty() || only.iter().any(|n| n == name);
     let mut more = Vec::new();
-    more.push(("second_run", runs_again(&s, cx).await));
-    more.push(("shortcuts", shortcuts_need_no_click(&s, cx).await));
-    more.push(("copy_line", copies_a_line(&s, cx).await));
-    more.push(("suggestions", suggests_while_typing(&s, cx).await));
-    more.push(("folding", folds_panels(&s, cx).await));
-    more.push(("interact", interacts(&s, cx).await));
-    more.push(("pages", opens_every_page(&s, cx).await));
-    more.push(("settings", settings_apply(&s, cx).await));
-    more.push(("editor_font", clicks_land_after_a_font_change(&s, cx).await));
-    more.push(("list_button", a_list_closes_by_its_button(&s, cx).await));
-    more.push(("device_id", copies_a_device_id(&s, cx).await));
-    more.push(("inspector", inspects_the_tree(&s, cx).await));
-    more.push(("device_actions", uses_device_actions(&s, cx).await));
-    more.push(("performance", shows_performance(&s, cx).await));
-    more.push(("narrow", the_bar_fits_a_narrow_window(&s, cx).await));
-    more.push(("own_window", moves_to_its_own_window(&s, cx).await));
-    let setup_ok = sets_up_a_device(&s, cx).await;
-    more.push(("side_by_side", runs_side_by_side(&s, cx, &dir).await));
+    macro_rules! check {
+        ($name:literal, $of:expr) => {
+            if wanted($name) {
+                more.push(($name, $of.await));
+            }
+        };
+    }
+    check!("second_run", runs_again(&s, cx));
+    check!("shortcuts", shortcuts_need_no_click(&s, cx));
+    check!("copy_line", copies_a_line(&s, cx));
+    check!("suggestions", suggests_while_typing(&s, cx));
+    check!("folding", folds_panels(&s, cx));
+    check!("interact", interacts(&s, cx));
+    check!("pages", opens_every_page(&s, cx));
+    check!("settings", settings_apply(&s, cx));
+    check!("editor_font", clicks_land_after_a_font_change(&s, cx));
+    check!("list_button", a_list_closes_by_its_button(&s, cx));
+    check!("device_id", copies_a_device_id(&s, cx));
+    check!("inspector", inspects_the_tree(&s, cx));
+    check!("device_actions", uses_device_actions(&s, cx));
+    check!("performance", shows_performance(&s, cx));
+    check!("narrow", the_bar_fits_a_narrow_window(&s, cx));
+    check!("lost_device", a_lost_device_says_so_in_any_width(&s, cx));
+    check!("own_window", moves_to_its_own_window(&s, cx));
+    check!("devices_page", uses_the_devices_page(&s, cx));
+    check!("chosen_devices", runs_on_chosen_devices(&s, cx, &dir));
+    check!("saved_runs", saves_runs(&s, cx, &dir));
+    let setup_ok = sets_up_a_device(&s, cx).await; // the checks after it use its device
+    check!("side_by_side", runs_side_by_side(&s, cx, &dir));
+    check!("beside", times_beside_the_code(&s, cx, &dir));
+    // A misspelt name must not pass as a check that went well.
+    if let Some(unknown) = only.iter().find(|n| more.iter().all(|(name, _)| name != n)) {
+        eprintln!("selftest: there is no check named {unknown}; its JSON line names them all");
+        return 1;
+    }
     let more_ok = more.iter().all(|(_, ok)| *ok);
     let more_json: String = more.iter().map(|(name, ok)| format!("\"{name}\":{ok},")).collect();
     let example_kept = records_into_a_copy(&s, cx, &dir).await;
@@ -1231,6 +2203,48 @@ impl DeviceTest {
     const IOS: Self = Self { platform: "iOS", app: "com.apple.Preferences", row: "General" };
 }
 
+/// Starts a simulator that is off from the Devices page, uses it, and turns it off: it must stay
+/// off although it is the selected device.
+async fn run_power_selftest(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> i32 {
+    async fn wait(s: &WeakEntity<Studio>, cx: &mut AsyncApp, secs: u64, check: impl Fn(&Studio) -> bool) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < end {
+            if s.update(cx, |s, _| check(s)).unwrap_or(false) {
+                return true;
+            }
+            sleep(cx, 200).await;
+        }
+        false
+    }
+    let id = s.update(cx, |s, _| s.options.sources.only[0].clone()).unwrap_or_default();
+    let _ = s.update(cx, |s, cx| s.go(studio::Page::Devices, cx));
+    if !wait(s, cx, 60, |s| s.devices_settled()).await || s.update(cx, |s, _| s.is_on(&id)).unwrap_or(true) {
+        eprintln!("selftest: {id} must be a simulator that is off");
+        return 1;
+    }
+    let began = std::time::Instant::now();
+    let pressed = press(s, cx, &format!("start-hidden:{id}")).await;
+    let started = pressed && wait(s, cx, 200, |s| s.devices_settled() && s.is_on(&id)).await;
+    let start = began.elapsed().as_secs_f64();
+    let used =
+        started && press(s, cx, &format!("use:{id}")).await && wait(s, cx, 90, |s| !s.tree_nodes().is_empty()).await;
+    let off = started && press(s, cx, &format!("off:{id}")).await;
+    let off = off && wait(s, cx, 60, |s| s.devices_settled() && !s.is_on(&id)).await;
+    // Whatever still wanted the device has had time to ask for it.
+    sleep(cx, 15_000).await;
+    let _ = s.update(cx, |s, cx| {
+        s.rescan(cx);
+        s.look_at_devices(cx);
+    });
+    sleep(cx, 5_000).await;
+    let stays_off = off && !s.update(cx, |s, _| s.is_on(&id)).unwrap_or(true);
+    let status = s.update(cx, |s, _| s.status.clone()).unwrap_or_default();
+    println!(
+        "{{\"started\":{started},\"start_s\":{start:.1},\"used\":{used},\"off\":{off},\"stays_off\":{stays_off},\"status\":{status:?}}}"
+    );
+    i32::from(!(started && used && off && stays_off))
+}
+
 /// The same, on a real device, using only the system Settings app (read-only: it opens a page
 /// and goes back). Prints the recorded YAML and timings.
 /// Scroll the page by hand, up and down, and count the pictures shown in each second.
@@ -1252,12 +2266,16 @@ async fn scrolls_live(s: &WeakEntity<Studio>, cx: &mut AsyncApp) -> Vec<usize> {
     shown
 }
 
+/// How long the device self-test waits for one step: a Mac of a build service needs up to three
+/// minutes for the first launch on a new simulator.
+const SLOW_SECS: u32 = 240;
+
 async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: DeviceTest) -> i32 {
     let started = std::time::Instant::now();
     let dir = std::env::temp_dir().join(format!("orbit-desktop-{}-{}", test.platform, std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("settings.yaml");
-    if !settle(&s, cx, false).await {
+    if !settle_within(&s, cx, false, SLOW_SECS).await {
         eprintln!("selftest: no {} device answered", test.platform);
         return 1;
     }
@@ -1271,7 +2289,20 @@ async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: Dev
 
     let t = std::time::Instant::now();
     let _ = s.update(cx, |s, cx| s.add_and_run("launch", cx));
-    settle(&s, cx, true).await;
+    let mut done = settle_within(&s, cx, true, SLOW_SECS).await;
+    let launched = |s: &WeakEntity<Studio>, cx: &mut AsyncApp| {
+        s.update(cx, |s, _| (s.step_status.first() == Some(&Some(StepStatus::Passed)), s.status.clone()))
+            .unwrap_or_default()
+    };
+    if let (false, why) = launched(&s, cx) {
+        eprintln!("selftest: the app did not start (finished: {done}): {why}; trying once more");
+        let _ = s.update(cx, |s, cx| s.run_step(0, cx));
+        done = settle_within(&s, cx, true, SLOW_SECS).await;
+        if let (false, why) = launched(&s, cx) {
+            eprintln!("selftest: the app did not start (finished: {done}): {why}");
+            return 1;
+        }
+    }
     step("launch_ms", t);
 
     let t = std::time::Instant::now();
@@ -1285,7 +2316,7 @@ async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: Dev
         }
         sleep(cx, 500).await;
         let _ = s.update(cx, |s, cx| s.refresh(cx));
-        settle(&s, cx, true).await;
+        settle_within(&s, cx, true, SLOW_SECS).await;
     }
     let Some(p) = found else {
         let seen = s.update(cx, |s, _| s.visible_texts(12)).unwrap_or_default();
@@ -1293,26 +2324,26 @@ async fn run_device_selftest(s: WeakEntity<Studio>, cx: &mut AsyncApp, test: Dev
         return 1;
     };
     let _ = s.update(cx, |s, cx| s.record_gesture(Gesture::Tap(p), cx));
-    settle(&s, cx, true).await;
+    settle_within(&s, cx, true, SLOW_SECS).await;
     step("tap_ms", t);
 
     let t = std::time::Instant::now();
     let _ = s.update(cx, |s, cx| s.add_and_run("back", cx));
-    settle(&s, cx, true).await;
+    settle_within(&s, cx, true, SLOW_SECS).await;
     step("back_ms", t);
 
     let t = std::time::Instant::now();
     let assert = format!("assert: {{ visible: \"{}\" }}", test.row);
     let _ = s.update(cx, |s, cx| s.add_and_run(&assert, cx));
-    settle(&s, cx, true).await;
+    settle_within(&s, cx, true, SLOW_SECS).await;
     step("assert_ms", t);
     let _ = s.update(cx, |s, cx| s.add_and_run("stop", cx));
-    settle(&s, cx, false).await;
+    settle_within(&s, cx, false, SLOW_SECS).await;
 
     let t = std::time::Instant::now();
     let _ = s.update(cx, |s, cx| s.run_flow(false, cx));
     sleep(cx, 200).await;
-    settle(&s, cx, false).await;
+    settle_within(&s, cx, false, SLOW_SECS).await;
     step("full_run_ms", t);
 
     let scroll_fps = scrolls_live(&s, cx).await;

@@ -3,6 +3,7 @@
 //! (`xtask check-engine-deps` enforces it).
 
 pub mod about;
+pub mod beside;
 pub mod cli_setup;
 pub mod clip;
 pub mod complete;
@@ -13,14 +14,18 @@ pub mod finger;
 pub mod fullpage;
 pub mod latest;
 pub mod lines;
+pub mod live;
 pub mod look;
 pub mod mark;
 pub mod orbiting;
 pub mod panels;
 pub mod perf_view;
 pub mod pointer;
+pub mod power;
 pub mod progress;
 pub mod record;
+pub mod results;
+pub mod runs;
 pub mod runview;
 pub mod session;
 pub mod setup;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use orbit_core::{DeviceInfo, DeviceStatus, Hierarchy, Platform};
+use orbit_core::{DeviceId, DeviceInfo, DeviceStatus, Hierarchy, Platform};
 use orbit_driver::Driver;
 use orbit_flow::{FlowSet, parse_flow};
 use orbit_runner::{EventSink, FlowResult, Job, RunConfig, run_job};
@@ -72,6 +72,36 @@ pub async fn frame(driver: Arc<dyn Driver>, timeout: Duration) -> Result<(orbit_
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!("the screen picture took longer than {}s", timeout.as_secs())),
     }
+}
+
+/// What decides how soon the next live picture is taken.
+#[derive(Debug, Clone, Copy)]
+pub struct PictureUse {
+    /// The pictures come as a stream, which waits for the next change by itself.
+    pub streamed: bool,
+    /// A test uses the device.
+    pub running: bool,
+    /// See [`Driver::pictures_apart`].
+    pub apart: bool,
+    /// The person touches the live screen.
+    pub touching: bool,
+    /// Since the picture last changed.
+    pub since_change: Duration,
+}
+
+/// From the start of one live picture to the start of the next, at least.
+pub fn picture_gap(now: PictureUse) -> Duration {
+    let moving = now.since_change < Duration::from_secs(2);
+    Duration::from_millis(match now {
+        PictureUse { streamed: true, .. } => 0,
+        // Each picture would hold up a step.
+        PictureUse { running: true, apart: false, .. } => 250,
+        PictureUse { running: true, .. } if moving => 50,
+        PictureUse { running: false, touching: true, .. } => 0,
+        PictureUse { running: false, .. } if moving => 33,
+        // Each picture costs the device work: few while nothing moves.
+        _ => 120,
+    })
 }
 
 async fn settled_hierarchy(driver: &dyn Driver, hurry: &AtomicBool) -> orbit_driver::Result<orbit_core::Hierarchy> {
@@ -217,6 +247,65 @@ pub fn keep_selected(devices: &mut Vec<DeviceSlot>, selected: Option<&DeviceSlot
     }
 }
 
+/// Which answers to "what devices are there?" still count. A search takes a while, and meanwhile
+/// a run may bring a device or turn one off.
+#[derive(Debug, Default)]
+pub struct Scans {
+    round: u64,
+    waiting: usize,
+    /// Being turned off, though the tools may still list them.
+    leaving: Vec<DeviceId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Use,
+    /// Too old; a newer search is under way.
+    Drop,
+    /// Too old, and no other search is under way.
+    Again,
+}
+
+impl Scans {
+    /// A search begins. Hand the number to [`Self::answer`] when it ends.
+    pub fn begin(&mut self) -> u64 {
+        self.waiting += 1;
+        self.round += 1;
+        self.round
+    }
+
+    /// The device came on and is used from now.
+    pub fn came(&mut self, id: &DeviceId) {
+        self.round += 1;
+        self.leaving.retain(|l| l != id);
+    }
+
+    /// The device is about to be turned off.
+    pub fn leaves(&mut self, id: &DeviceId) {
+        self.round += 1;
+        self.leaving.push(id.clone());
+    }
+
+    /// Nothing is being turned off any more: the next search tells what is there.
+    pub fn settled(&mut self) {
+        self.leaving.clear();
+    }
+
+    pub fn answer(&mut self, round: u64) -> Answer {
+        self.waiting = self.waiting.saturating_sub(1);
+        match (round == self.round, self.waiting) {
+            (true, _) => Answer::Use,
+            (false, 0) => Answer::Again,
+            (false, _) => Answer::Drop,
+        }
+    }
+
+    /// Take out the devices that are being turned off.
+    pub fn without_leaving(&self, devices: &mut Vec<DeviceSlot>) {
+        devices.retain(|d| !self.leaving.contains(&d.info.id));
+    }
+}
+
 /// How often [`warm_up`] should be repeated: well under the time after which an idle helper ends.
 pub const WARM_EVERY: Duration = Duration::from_secs(120);
 
@@ -259,8 +348,9 @@ pub async fn list(sources: &DeviceSources) -> (Vec<DeviceSlot>, Option<String>) 
         }
     }
     if let Some(done) = &sources.setup_mock {
-        let app = orbit_mock::build::login_app();
-        let package = app.package.clone();
+        // The app of `examples/mock/login-app`, so that one test runs on both simulated phones.
+        let package = "com.example.login".to_string();
+        let app = orbit_mock::MockApp { package: package.clone(), ..orbit_mock::build::login_app() };
         let dev = orbit_mock::MockDevice::new(SETUP_MOCK).with_app(app);
         let _ = dev.launch_app(&package, &orbit_driver::LaunchOptions::default()).await;
         if let Ok(mut info) = dev.device_info().await {
@@ -320,6 +410,20 @@ mod tests {
 
     const FLOW: &str = "app: com.example\nenv: { USER: demo }\nsteps:\n  - launch\n";
 
+    #[test]
+    fn a_run_shows_more_pictures_when_they_do_not_delay_its_steps() {
+        let ms = Duration::from_millis;
+        let now = PictureUse { streamed: false, running: false, apart: false, touching: false, since_change: ms(0) };
+        assert_eq!(picture_gap(now), ms(33));
+        assert_eq!(picture_gap(PictureUse { touching: true, ..now }), ms(0));
+        assert_eq!(picture_gap(PictureUse { since_change: ms(2000), ..now }), ms(120));
+        let run = PictureUse { running: true, ..now };
+        assert_eq!(picture_gap(run), ms(250));
+        assert_eq!(picture_gap(PictureUse { apart: true, ..run }), ms(50));
+        assert_eq!(picture_gap(PictureUse { apart: true, since_change: ms(2000), ..run }), ms(120));
+        assert_eq!(picture_gap(PictureUse { streamed: true, ..run }), ms(0));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn recorded_step_runs_with_flow_context() {
         let dev = Arc::new(orbit_mock::MockDevice::new("m").with_app(login_app()));
@@ -370,6 +474,41 @@ mod tests {
         let mut now = Vec::new();
         keep_selected(&mut now, Some(&emulator));
         assert!(now.is_empty(), "a closed emulator is gone");
+    }
+
+    #[tokio::test]
+    async fn a_device_that_was_turned_off_does_not_come_back() {
+        let sources = DeviceSources { setup_mock: Some(Arc::new(AtomicUsize::new(5))), ..DeviceSources::default() };
+        let found = list(&sources).await.0;
+        let id = found[0].info.id.clone();
+        let mut scans = Scans::default();
+
+        let before = scans.begin();
+        scans.leaves(&id);
+        assert_eq!(scans.answer(before), Answer::Again, "it saw the device while it was on");
+
+        let during = scans.begin();
+        assert_eq!(scans.answer(during), Answer::Use);
+        let mut devices = found.clone();
+        scans.without_leaving(&mut devices);
+        assert!(devices.is_empty(), "it is still listed while it turns off");
+
+        scans.settled();
+        let mut devices = found.clone();
+        scans.without_leaving(&mut devices);
+        assert_eq!(devices.len(), 1, "it did not turn off after all");
+    }
+
+    #[test]
+    fn a_device_that_just_came_on_is_not_lost() {
+        let id = DeviceId::new("A");
+        let mut scans = Scans::default();
+        let (first, second) = (scans.begin(), scans.begin());
+        assert_eq!(scans.answer(first), Answer::Drop, "the second one is under way");
+        scans.leaves(&id);
+        scans.came(&id);
+        assert_eq!(scans.answer(second), Answer::Again);
+        assert!(scans.leaving.is_empty());
     }
 
     #[tokio::test]

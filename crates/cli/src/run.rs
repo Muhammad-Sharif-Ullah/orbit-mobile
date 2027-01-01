@@ -1,22 +1,29 @@
 //! `orbit run`: load flows, pick devices, run, print progress, write reports.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Args;
 use orbit_adb::Adb;
 use orbit_android::{AndroidDriver, list_devices};
+use orbit_core::secrets::Vault;
 use orbit_core::{FlowStatus, RunEvent, StepStatus, format_duration, parse_duration};
 use orbit_driver::Driver;
+use orbit_flow::{FlowSet, Order, RunOn, Window, parse_devices_file};
+use orbit_ios::IosHost;
 use orbit_mock::MockDevice;
 use orbit_report::{Formats, RunMeta};
+use orbit_runlog::{About, Recorder};
 use orbit_runner::{EventSink, RunConfig, Video};
-use orbit_scheduler::{DeviceSlot, SchedulerConfig, Strategy, expand, run_all, shard};
-use tokio_util::sync::CancellationToken;
+use orbit_scheduler::{DeviceSlot, SchedulerConfig, expand, shard};
+use orbit_studio::power::{Choice, Machine, Note, Open, Power, PowerError, run_on, settle};
+use orbit_studio::runs;
 
+use crate::power::{StillOn, cancel_on_ctrl_c};
 use crate::ui::Ui;
 use crate::{EXIT_INFRA, EXIT_USAGE};
 
@@ -25,7 +32,8 @@ pub struct RunArgs {
     /// Flow files or directories.
     #[arg(required = true)]
     pub paths: Vec<PathBuf>,
-    /// Run on this device (repeat for several). Default: every online device.
+    /// Run on this device, by name or id (repeat for several). Default: every online Android
+    /// device, or those the test names in `run_on`.
     #[arg(long = "device", short = 'd')]
     pub devices: Vec<String>,
     /// Run against a simulated app described by this YAML file instead of real devices.
@@ -47,8 +55,20 @@ pub struct RunArgs {
     #[arg(long, value_name = "I/N")]
     pub shard: Option<String>,
     /// Run every flow on every device instead of spreading flows across devices.
-    #[arg(long)]
+    #[arg(long, visible_alias = "same-test")]
     pub replicate: bool,
+    /// Run on all devices at once, or on one after the other (the same flows on each).
+    #[arg(long, value_name = "together|one-by-one")]
+    pub order: Option<Order>,
+    /// Start named devices that are off, without a window or with one.
+    #[arg(long, value_name = "hidden|window")]
+    pub start: Option<Window>,
+    /// Turn off the devices that were started for this run after it, also when it fails.
+    #[arg(long)]
+    pub stop_after: bool,
+    /// A YAML file that names the devices and says how to run on them.
+    #[arg(long = "devices", value_name = "FILE", conflicts_with = "devices")]
+    pub devices_file: Option<PathBuf>,
     /// Maximum flows running at once (default: one per device).
     #[arg(long)]
     pub parallel: Option<usize>,
@@ -71,10 +91,18 @@ pub struct RunArgs {
     /// `--video=failed` keeps only the videos of flows that did not pass.
     #[arg(long, value_name = "WHICH", num_args = 0..=1, require_equals = true, default_missing_value = "all", value_parser = ["all", "failed"])]
     pub video: Option<String>,
-    /// Measure the app under test while it runs: CPU, memory, data and janky frames, with
+    /// Measure the app under test while it runs: CPU, memory, data and slow frames, with
     /// possible leaks and the slowest steps (Android, and iOS simulators).
     #[arg(long)]
     pub perf: bool,
+    /// Keep the whole run as plain files in `runs/` of the artifacts directory: every event, a
+    /// picture and the elements of each step, the readings of --perf and the reports.
+    #[arg(long)]
+    pub save_log: bool,
+    /// Frames per second the app should reach; later frames count as slow. Default: what the
+    /// screen can show. Turns on --perf.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=240))]
+    pub target_fps: Option<u32>,
     /// Reports to write into the artifacts directory: json, junit, html, all or none.
     #[arg(long, default_value = "all")]
     pub report: String,
@@ -112,68 +140,83 @@ fn parse_shard(s: &str) -> anyhow::Result<(usize, usize)> {
     parse().with_context(|| format!("--shard {s:?} must look like I/N with 1 <= I <= N, e.g. 2/4"))
 }
 
-async fn android_slots(wanted: &[String], ui: Ui) -> anyhow::Result<Vec<DeviceSlot>> {
+/// Every Android device that is on, for a run that names none.
+async fn android_slots(ui: Ui) -> anyhow::Result<Vec<DeviceSlot>> {
     // iOS simulators are used only when named: flows written for Android would not run there.
     let sims = crate::devices::booted_simulators().await;
-    let host = Arc::new(orbit_ios::IosHost::new());
-    let mut slots = Vec::new();
-    let mut android_wanted = Vec::new();
-    for w in wanted {
-        match crate::devices::find_simulator(&sims, w) {
-            Some(sim) => slots.push(DeviceSlot {
-                driver: Arc::new(orbit_ios::IosDriver::new(Arc::clone(&host), sim.clone())),
-                info: sim.info(),
-            }),
-            None => {
-                if let Some(why) = crate::ios_setup::why_not_ready(w).await {
-                    bail!("{why}");
-                }
-                android_wanted.push(w.clone());
-            }
-        }
-    }
-    if !wanted.is_empty() && android_wanted.is_empty() {
-        return Ok(slots);
-    }
-    if wanted.is_empty() && !sims.is_empty() {
+    if let Some(sim) = sims.first() {
         eprintln!(
             "{} {} iOS simulator(s) or device(s) available; name one with -d to run on it (e.g. -d {})",
             ui.dim("note:"),
             sims.len(),
-            sims[0].udid()
+            sim.udid()
         );
     }
-    let wanted = &android_wanted[..];
     let adb = Adb::discover()?;
-    let list = list_devices(&adb).await.context("listing devices with adb")?;
-    for w in wanted {
-        match list.iter().find(|d| d.id.as_str() == w) {
-            None => bail!("no device {w}; `orbit devices` lists the connected ones"),
-            Some(d) if !d.status.is_online() => {
-                bail!("{w} is {:?}: {}", d.status, d.status.hint().unwrap_or("check the device"))
-            }
-            Some(_) => {}
-        }
-    }
-    for info in list {
-        let chosen =
-            if wanted.is_empty() { info.status.is_online() } else { wanted.iter().any(|w| w == info.id.as_str()) };
-        if !chosen {
-            if !info.status.is_online() && wanted.is_empty() {
-                eprintln!(
-                    "{} skipping {} ({:?}): {}",
-                    ui.yellow("note:"),
-                    info.id,
-                    info.status,
-                    info.status.hint().unwrap_or("check the device")
-                );
-            }
+    let mut slots = Vec::new();
+    for info in list_devices(&adb).await.context("listing devices with adb")? {
+        if !info.status.is_online() {
+            eprintln!(
+                "{} skipping {} ({:?}): {}",
+                ui.yellow("note:"),
+                info.id,
+                info.status,
+                info.status.hint().unwrap_or("check the device")
+            );
             continue;
         }
         let driver: Arc<dyn Driver> = Arc::new(AndroidDriver::new(adb.clone(), info.id.as_str()));
         slots.push(DeviceSlot { driver, info });
     }
     Ok(slots)
+}
+
+/// Why the run did not start, and what to do.
+async fn explain(e: PowerError) -> String {
+    // Why was said when it happened.
+    if let PowerError::NotStarted { name, .. } = &e {
+        return format!("no test was run, because {name} did not start");
+    }
+    let PowerError::NotReady { name } = &e else { return e.to_string() };
+    if let Some(why) = crate::ios_setup::why_not_ready(name).await {
+        return why;
+    }
+    let listed = match Adb::discover() {
+        Ok(adb) => list_devices(&adb).await.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let hint = listed.iter().find(|d| d.name == *name || d.id.as_str() == name).and_then(|d| d.status.hint());
+    hint.map_or_else(|| e.to_string(), |hint| format!("{name} is not ready: {hint}"))
+}
+
+/// The devices and the order, from the command line, the devices file and the tests.
+fn choice(args: &RunArgs, set: &FlowSet, roots: &[PathBuf]) -> anyhow::Result<Choice> {
+    let cli = RunOn {
+        devices: args.devices.clone(),
+        order: args.order,
+        start: args.start,
+        stop_after: args.stop_after.then_some(true),
+        same_test: args.replicate.then_some(true),
+    };
+    let file = match &args.devices_file {
+        None => RunOn::default(),
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read the devices file {}; check its path", path.display()))?;
+            parse_devices_file(&text, path).map_err(|problems| {
+                let all: Vec<String> = problems.iter().map(ToString::to_string).collect();
+                anyhow::anyhow!("{}", all.join("\n"))
+            })?
+        }
+    };
+    // Simulated devices have no names and are always on.
+    let real = |r: RunOn| match args.mock {
+        Some(_) => RunOn { devices: Vec::new(), start: None, stop_after: None, ..r },
+        None => r,
+    };
+    let tests: Vec<(PathBuf, RunOn)> =
+        roots.iter().filter_map(|p| Some((p.clone(), real(set.flows.get(p)?.run_on.clone()?)))).collect();
+    Ok(settle(real(cli), real(file), &tests, RunOn::default())?)
 }
 
 pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<u8> {
@@ -219,7 +262,8 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
         return Ok(EXIT_USAGE);
     }
 
-    // 2. Devices.
+    // 2. Devices: simulated, named (perhaps off), or every Android device that is on.
+    let mut choice = choice(&args, &set, &roots)?;
     let slots = match &args.mock {
         Some(spec) => {
             let mut v = Vec::new();
@@ -231,7 +275,15 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
             }
             v
         }
-        None => match android_slots(&args.devices, ui).await {
+        None if !choice.devices.is_empty() => Vec::new(),
+        None => match android_slots(ui).await {
+            Ok(v) if v.is_empty() => {
+                eprintln!(
+                    "{} no online device. Connect a phone with USB debugging, name a device to start (`-d Pixel_9a --start hidden`; `orbit devices --all` lists them), or try `--mock examples/mock/login-app/app.yaml`.",
+                    ui.red("error:")
+                );
+                return Ok(EXIT_INFRA);
+            }
             Ok(v) => v,
             Err(e) => {
                 eprintln!("{} {e:#}", ui.red("error:"));
@@ -239,39 +291,53 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
             }
         },
     };
-    if slots.is_empty() {
-        eprintln!(
-            "{} no online device. Connect a phone with USB debugging, start an emulator, or try `--mock examples/mock/login-app/app.yaml`.",
-            ui.red("error:")
-        );
-        return Ok(EXIT_INFRA);
-    }
+    let (power, names): (Box<dyn Power>, Vec<String>) = if slots.is_empty() {
+        (Box::new(Machine::new(Arc::new(IosHost::new()))), choice.devices.clone())
+    } else {
+        choice.devices = slots.iter().map(|s| s.info.id.to_string()).collect();
+        let names = slots.iter().map(|s| format!("{} ({})", s.info.id, s.info.name)).collect();
+        (Box::new(Open(slots)), names)
+    };
+    let multi = names.len() > 1;
     if !args.json {
-        let names: Vec<String> = slots.iter().map(|s| format!("{} ({})", s.info.id, s.info.name)).collect();
-        eprintln!("Running {} flow(s) on {}", items.len(), names.join(", "));
+        let order = if multi && choice.order == Order::OneByOne { ", one after the other" } else { "" };
+        eprintln!("Running {} flow(s) on {}{order}", items.len(), names.join(", "));
     }
 
     // 3. Run, with Ctrl-C = graceful cancel (teardown runs), twice = immediate exit.
-    let cancel = CancellationToken::new();
-    {
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                eprintln!("\nCancelling: finishing teardown steps. Press Ctrl-C again to stop immediately.");
-                cancel.cancel();
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    std::process::exit(i32::from(EXIT_INFRA));
-                }
-            }
-        });
-    }
+    let on = Arc::new(Mutex::new(StillOn::default()));
+    let cancel = cancel_on_ctrl_c("Cancelling: finishing teardown steps.", Arc::clone(&on));
+    let notes = |n: Note| {
+        on.lock().unwrap_or_else(|p| p.into_inner()).note(&n);
+        crate::power::print(&n, ui);
+    };
     let video = match args.video.as_deref() {
         None => Video::Off,
         Some("failed") => Video::Failed,
         Some(_) => Video::All,
     };
+    // Files of a saved run belong in its folder. Without one the tests still run.
+    let vault = Vault::default();
+    let mut recorder = if args.save_log {
+        vault.extend(&runs::known_secrets(&set, &env));
+        let about = About {
+            title: runs::title(&items),
+            command: command_line.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            target_fps: args.target_fps,
+            keep: true,
+        };
+        match Recorder::begin(&args.artifacts_dir.join("runs"), about, vault.clone()) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("{} the run is not saved: {e}", ui.yellow("warning:"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let cfg = SchedulerConfig {
-        strategy: if args.replicate { Strategy::Replicate } else { Strategy::Shard },
         parallel: args.parallel,
         retries: args.retries,
         retry_on_other_device: args.retry_other_device,
@@ -281,26 +347,45 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
         run: RunConfig {
             env,
             step_timeout,
-            artifacts_dir: args.artifacts_dir.clone(),
+            artifacts_dir: recorder.as_ref().map_or_else(|| args.artifacts_dir.clone(), |r| r.dir().to_path_buf()),
             video,
-            perf: args.perf,
+            perf: args.perf || args.save_log || args.target_fps.is_some(),
+            target_fps: args.target_fps,
+            record: recorder.is_some(),
+            vault,
             ..RunConfig::default()
         },
+        ..SchedulerConfig::default()
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let multi = slots.len() > 1;
     let (json, verbose) = (args.json, args.verbose);
     let printer = tokio::spawn(async move {
         while let Some(e) = rx.recv().await {
+            if let Some(why) = recorder.as_mut().and_then(|r| r.record(&e)) {
+                eprintln!("{} saving stopped, the run goes on: {why}", ui.yellow("warning:"));
+            }
             print_event(&e, json, verbose, multi, ui);
         }
+        recorder
     });
     let meta = RunMeta::now(env!("CARGO_PKG_VERSION"), &command_line);
-    let summary = run_all(slots, items, Arc::new(set), cfg, EventSink::new(tx), cancel).await;
-    let _ = printer.await;
+    let ran = run_on(&*power, &choice, items, Arc::new(set), cfg, EventSink::new(tx), notes, cancel).await;
+    let recorder = printer.await.ok().flatten();
+    let summary = match ran {
+        Ok(s) => s,
+        Err(e) => {
+            // No test ran: there is nothing to look at later.
+            if let Some(Err(e)) = recorder.map(Recorder::discard) {
+                eprintln!("{} {e}", ui.yellow("warning:"));
+            }
+            eprintln!("{} {}", ui.red("error:"), explain(e).await);
+            return Ok(EXIT_INFRA);
+        }
+    };
 
     // 4. Reports and summary.
     let written = orbit_report::write_all(&args.artifacts_dir, &summary, &meta, formats);
+    let saved = recorder.map(|r| runs::finish(r, &summary, &meta));
     if !args.json {
         eprintln!();
         for o in &summary.outcomes {
@@ -341,6 +426,12 @@ pub async fn run(args: RunArgs, ui: Ui, command_line: String) -> anyhow::Result<
             Err(e) => eprintln!("{} {e}", ui.red("error:")),
         }
     }
+    if let Some((dir, whole)) = saved {
+        if let Err(why) = whole {
+            eprintln!("{} the saved run is not whole: {why}", ui.yellow("warning:"));
+        }
+        eprintln!("saved run: {}", dir.display());
+    }
     if written.is_err() && summary.exit_code() == 0 {
         return Ok(EXIT_INFRA);
     }
@@ -362,7 +453,8 @@ fn badge(s: FlowStatus, ui: Ui) -> String {
 fn print_event(e: &RunEvent, json: bool, verbose: bool, multi: bool, ui: Ui) {
     if json {
         if let Ok(line) = serde_json::to_string(e) {
-            println!("{line}");
+            // A reader that has seen enough (`| head`) must not end the tests.
+            let _ = writeln!(std::io::stdout(), "{line}");
         }
         return;
     }
@@ -416,5 +508,50 @@ fn print_event(e: &RunEvent, json: bool, verbose: bool, multi: bool, ui: Ui) {
         }
         RunEvent::Log { device, message, .. } if verbose => eprintln!("{}  {}", tag(device), ui.dim(message)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use clap::Parser;
+    use orbit_studio::power::view::as_command;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(flatten)]
+        run: RunArgs,
+    }
+
+    /// The command the desktop app offers to copy, read by a real shell and by this program.
+    #[cfg(unix)]
+    #[test]
+    fn the_copied_command_says_the_same() {
+        let all = Choice {
+            devices: ["iPhone 18 Pro", "Sam's \"big\" $HOME `phone`", "Pixel_9a", "-odd", "a\\b*"]
+                .map(String::from)
+                .to_vec(),
+            order: Order::OneByOne,
+            start: Some(Window::Hidden),
+            stop_after: true,
+            same_test: true,
+        };
+        let split = Choice { order: Order::Together, start: None, stop_after: false, same_test: false, ..all.clone() };
+        let same = Choice { same_test: true, start: Some(Window::Shown), ..split.clone() };
+        let path = Path::new("my tests/it's $1.yaml");
+        for choice in [all, split, same] {
+            let text = as_command(&choice, path);
+            let words = text.strip_prefix("orbit run ").unwrap();
+            let out = Command::new("sh").arg("-c").arg(format!("printf '%s\\0' {words}")).output().unwrap();
+            let words = String::from_utf8(out.stdout).unwrap();
+            let args = Line::try_parse_from(["run"].into_iter().chain(words.trim_end_matches('\0').split('\0')));
+            let args = args.unwrap_or_else(|e| panic!("{text}\n{e}")).run;
+            assert_eq!(args.paths, [path], "{text}");
+            assert_eq!(super::choice(&args, &FlowSet::default(), &[]).unwrap(), choice, "{text}");
+        }
     }
 }

@@ -16,6 +16,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "process", "io-util"] }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["time", "sync", "process", "io-util", "macros", "rt-multi-thread"] }
 
 [lints]

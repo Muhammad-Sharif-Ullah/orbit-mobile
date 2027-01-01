@@ -281,6 +281,10 @@ fn values<'a>(key: &str, value: &'a str, known: Known) -> Option<(&'a str, Vec<S
         "swipe" | "direction" => words(DIRECTIONS, "direction"),
         "optional" | "clear" => words(&["true", "false"], ""),
         "platform" => words(&["android", "ios", "any"], "platform"),
+        "device" => words(&["real", "virtual"], "kind of device"),
+        "order" => words(&["together", "one-by-one"], "devices"),
+        "start" => words(&["hidden", "window"], "devices that are off"),
+        "stop_after" => words(&["true", "false"], ""),
         "wait" => words(&["settle", "1s", "5s"], "wait"),
         "run" => known.flows.iter().map(|f| suggestion(f, "flow", orbit_flow::edit::yaml_scalar(f))).collect(),
         k if ELEMENT_KEYS.contains(&k) => elements(known.screen?),
@@ -509,6 +513,7 @@ mod tests {
         assert_eq!(inserts(&format!("{TOP}  - key: ent|")), ["enter"]);
         assert_eq!(inserts(&format!("{TOP}  - swipe: |")), ["up", "down", "left", "right"]);
         assert_eq!(inserts(&format!("{TOP}  - run: sha|")), ["flows/shared.yaml"]);
+        assert_eq!(inserts(&format!("{TOP}  - tap: OK\n    when: {{ device: |")), ["real", "virtual"]);
         assert_eq!(inserts(&format!("{TOP}  - tap: OK\n    optional: t|")), ["true"]);
     }
 

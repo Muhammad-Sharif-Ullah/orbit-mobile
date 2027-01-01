@@ -14,8 +14,10 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
+pub use orbit_core::rfc3339;
+use orbit_core::secrets::Secrets;
 use orbit_core::{FlowStatus, StepStatus};
 use orbit_runner::FlowResult;
 use orbit_scheduler::{Outcome, Summary, by_device};
@@ -73,8 +75,39 @@ impl Formats {
     }
 }
 
-/// Write the chosen reports into `dir`. Returns the files written.
+/// A copy of the run without its secret values. They are taken out before a report is made of it,
+/// so that no escaping (`"` in JSON, `<` in HTML) hides them from the search.
+fn without_secrets(summary: &Summary, meta: &RunMeta) -> (Summary, RunMeta) {
+    let mut secrets = Secrets::default();
+    for o in &summary.outcomes {
+        secrets.extend(&o.result.secrets);
+        for a in &o.attempts {
+            secrets.extend(&a.secrets);
+        }
+    }
+    let (mut summary, mut meta) = (summary.clone(), meta.clone());
+    if secrets.is_empty() {
+        return (summary, meta);
+    }
+    let hide = |s: &mut String| *s = secrets.hide(s);
+    hide(&mut meta.command);
+    for r in summary.outcomes.iter_mut().flat_map(|o| o.attempts.iter_mut().chain(std::iter::once(&mut o.result))) {
+        hide(&mut r.flow);
+        r.row.iter_mut().chain(&mut r.message).for_each(hide);
+        for s in &mut r.steps {
+            hide(&mut s.label);
+            s.message.iter_mut().for_each(hide);
+        }
+        if let Some(p) = &mut r.perf {
+            p.steps.iter_mut().map(|s| &mut s.label).chain(p.leaks.iter_mut().map(|l| &mut l.label)).for_each(hide);
+        }
+    }
+    (summary, meta)
+}
+
+/// Write the chosen reports into `dir`, without the run's secret values. Returns the files written.
 pub fn write_all(dir: &Path, summary: &Summary, meta: &RunMeta, formats: Formats) -> Result<Vec<PathBuf>, ReportError> {
+    let (summary, meta) = &without_secrets(summary, meta);
     std::fs::create_dir_all(dir).map_err(|source| ReportError::Write { path: dir.to_path_buf(), source })?;
     let mut written = Vec::new();
     let mut put = |name: &str, body: String| -> Result<(), ReportError> {
@@ -141,30 +174,6 @@ fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
         out.push(c);
     }
     Some(out)
-}
-
-/// RFC 3339 UTC timestamp without external crates.
-pub fn rfc3339(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let secs = d.as_secs();
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let (y, m, day) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
-/// Howard Hinnant's days-to-civil algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
-    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// Escape for XML/HTML text and attribute values. Also drops characters XML 1.0 forbids
@@ -544,28 +553,19 @@ pub fn html(summary: &Summary, meta: &RunMeta, dir: &Path) -> String {
 
 /// Memory over time as a small line, and the findings under it.
 fn perf_html(h: &mut String, p: &orbit_runner::perf::PerfSummary) {
-    use orbit_runner::perf::{bytes, mb, step_cost};
-    let _ = write!(
-        h,
-        "<div class=\"perf\"><b>Performance</b> · memory {} → {} (peak {}) · CPU peak {:.0}% · data {} in, {} out",
-        mb(p.memory_start),
-        mb(p.memory_end),
-        mb(p.memory_peak),
-        p.cpu_peak,
-        bytes(p.bytes_in),
-        bytes(p.bytes_out)
-    );
-    if p.frames > 0 {
-        let _ = write!(h, " · {} frames, {} janky", p.frames, p.janky);
-    }
-    if p.samples.len() > 1 {
-        let (lo, hi) = p.samples.iter().fold((u64::MAX, 0), |(lo, hi), s| (lo.min(s.memory), hi.max(s.memory)));
+    use orbit_runner::perf::{mb, step_cost};
+    let totals = p.totals();
+    let totals = if totals.is_empty() { "not measured".to_string() } else { totals.join(" · ") };
+    let _ = write!(h, "<div class=\"perf\"><b>Performance</b> · {}", escape(&totals));
+    // A reading without memory leaves no dip: the line goes on to the next one.
+    let memory: Vec<(u64, u64)> = p.samples.iter().filter_map(|s| Some((s.at_ms, s.memory?))).collect();
+    if memory.len() > 1 {
+        let (lo, hi) = memory.iter().fold((u64::MAX, 0), |(lo, hi), (_, m)| (lo.min(*m), hi.max(*m)));
         let span = (hi - lo).max(1) as f64;
-        let last = p.samples.last().map_or(1, |s| s.at_ms.max(1)) as f64;
-        let points: Vec<String> = p
-            .samples
+        let last = memory.last().map_or(1, |(at, _)| (*at).max(1)) as f64;
+        let points: Vec<String> = memory
             .iter()
-            .map(|s| format!("{:.1},{:.1}", s.at_ms as f64 / last * 600.0, 38.0 - (s.memory - lo) as f64 / span * 34.0))
+            .map(|(at, m)| format!("{:.1},{:.1}", *at as f64 / last * 600.0, 38.0 - (m - lo) as f64 / span * 34.0))
             .collect();
         let _ = write!(
             h,
@@ -587,7 +587,7 @@ fn perf_html(h: &mut String, p: &orbit_runner::perf::PerfSummary) {
         ("Slowest", p.slowest(3)),
         ("Most memory", p.memory_growth(3)),
         ("Most data", p.heaviest_data(3)),
-        ("Janky", p.jankiest(3)),
+        ("Slow frames", p.jankiest(3)),
     ] {
         if !list.is_empty() {
             let steps: Vec<String> = list
@@ -608,10 +608,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dates() {
-        assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00Z");
-        assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(1_796_947_199)), "2026-12-10T23:59:59Z");
+    fn a_missing_total_is_not_printed_and_is_null() {
+        let p = orbit_runner::perf::PerfSummary { memory_start: Some(1 << 20), ..Default::default() };
+        let mut h = String::new();
+        perf_html(&mut h, &p);
+        assert!(h.contains("not measured") && !h.contains("CPU") && !h.contains("data"), "{h}");
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            (&v["bytes_in"], &v["janky"], &v["cpu_peak"]),
+            (&serde_json::Value::Null, &serde_json::Value::Null, &serde_json::Value::Null)
+        );
     }
 
     #[test]

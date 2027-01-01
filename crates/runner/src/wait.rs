@@ -43,8 +43,12 @@ impl Default for SettleConfig {
 }
 
 impl SettleConfig {
-    pub fn next_interval(&self, cur: Duration) -> Duration {
-        (cur.mul_f32(1.5)).clamp(self.poll_min, self.poll_max)
+    /// The pause after a read that took `read`. It grows to four times the read, so reading takes
+    /// at most about a fifth of the time: a quick device sees sooner what appears, a slow one is
+    /// not kept busy.
+    pub fn next_interval(&self, cur: Duration, read: Duration) -> Duration {
+        let cap = (read * 4).max(self.poll_min.mul_f32(1.5)).min(self.poll_max);
+        cur.mul_f32(1.5).min(cap).max(self.poll_min)
     }
 
     /// Once the element is there, the screen is usually a few frames from still: poll quickly.
@@ -149,6 +153,21 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_screen_is_read_more_often_than_a_slow_one() {
+        let c = SettleConfig::default();
+        let ms = Duration::from_millis;
+        let after_many = |read: Duration| (0..20).fold(c.poll_min, |i, _| c.next_interval(i, read));
+        // Reads that cost nearly nothing: what appears is seen soon, still with a pause between.
+        assert_eq!(after_many(ms(5)), ms(150));
+        // Reading takes at most about a fifth of the time.
+        assert_eq!(after_many(ms(60)), ms(240));
+        // Never slower than the cap, however slow the device.
+        assert_eq!(after_many(ms(900)), c.poll_max);
+        // It still starts fast.
+        assert_eq!(c.next_interval(c.poll_min, ms(900)), ms(150));
+    }
+
+    #[test]
     fn identical_snapshots_settle() {
         let mut t = SettleTracker::default();
         assert!(!t.observe(&h(&["a", "b"], 0)));
@@ -206,7 +225,7 @@ mod tests {
         let c = SettleConfig::default();
         let mut d = c.poll_min;
         for _ in 0..20 {
-            d = c.next_interval(d);
+            d = c.next_interval(d, Duration::from_secs(1));
         }
         assert_eq!(d, c.poll_max);
     }

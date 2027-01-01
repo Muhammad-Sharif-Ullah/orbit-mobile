@@ -1,0 +1,17 @@
+# Every character must arrive, in order, also capitals and signs (they need Shift).
+version: 1
+name: typing stays exact
+app: com.android.settings
+platform: android
+env: { T: "aAbB1!@#x_Y-z 0987 Quick.Brown,Fox(Jumps)Over+The=Lazy/Dog? mM%nN&oO*pP:qQ;rR aa bb cc ZZ YY 11 22 end" }
+steps:
+  - launch: { stop: true }
+  - tap: { id: search_action_bar }
+  - wait: { visible: { class: EditText }, timeout: 15s }
+  - repeat:
+      times: 8
+      steps:
+        - type: { text: "${T}", into: { class: EditText }, clear: true }
+        - assert: { text: { class: EditText, equals: "${T}" }, timeout: 5s }
+teardown:
+  - stop

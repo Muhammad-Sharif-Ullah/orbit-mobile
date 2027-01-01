@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use orbit_flow::{Order, RunOn, Window};
+
 /// Folders never worth showing (build output, dependencies, VCS data).
 const SKIP: &[&str] = &["target", "node_modules", "build", "dist", "Pods", "DerivedData"];
 
@@ -241,7 +243,8 @@ pub fn move_to_trash(path: &Path) -> FileResult<PathBuf> {
     move_into(path, &trash)
 }
 
-fn move_into(path: &Path, trash: &Path) -> FileResult<PathBuf> {
+/// Move into the folder `trash`.
+pub fn move_into(path: &Path, trash: &Path) -> FileResult<PathBuf> {
     std::fs::create_dir_all(trash).map_err(|e| format!("cannot open the Trash ({}): {e}", trash.display()))?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = path.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -272,6 +275,151 @@ pub fn remember_project(dir: &Path) -> FileResult<()> {
     }
     let text: Vec<String> = list.iter().map(|p| p.display().to_string()).collect();
     std::fs::write(&file, text.join("\n")).map_err(|e| format!("cannot write {}: {e}", file.display()))
+}
+
+/// The flows open in a project's tabs, kept for the next start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenFiles {
+    /// In tab order.
+    pub tabs: Vec<PathBuf>,
+    /// The one in the editor; `None` when that is a flow never saved.
+    pub active: Option<PathBuf>,
+}
+
+/// Lines kept for all projects together, so that the file never grows without end.
+const OPEN_FILES_MAX: usize = 300;
+
+impl OpenFiles {
+    /// The files of `project` in `text`: one path a line, after `*` (in the editor) or `-`.
+    fn from_text(text: &str, project: &Path) -> Self {
+        let mut open = Self::default();
+        for line in text.lines() {
+            let (active, path) = match (line.strip_prefix('*'), line.strip_prefix('-')) {
+                (Some(p), _) => (true, PathBuf::from(p)),
+                (_, Some(p)) => (false, PathBuf::from(p)),
+                _ => continue,
+            };
+            if !path.starts_with(project) || open.tabs.contains(&path) {
+                continue;
+            }
+            if active {
+                open.active = Some(path.clone());
+            }
+            open.tabs.push(path);
+        }
+        open
+    }
+
+    /// `text` with the files of `project` replaced by these; other projects keep theirs.
+    fn to_text(&self, text: &str, project: &Path) -> String {
+        let mine = self.tabs.iter().filter(|p| p.starts_with(project)).map(|p| {
+            let mark = if self.active.as_ref() == Some(p) { '*' } else { '-' };
+            format!("{mark}{}", p.display())
+        });
+        let others = text.lines().filter(|l| l.get(1..).is_some_and(|p| !Path::new(p).starts_with(project)));
+        mine.chain(others.map(String::from)).take(OPEN_FILES_MAX).collect::<Vec<_>>().join("\n")
+    }
+
+    /// What was open in `project` last time, without files that are gone.
+    pub fn load(project: &Path) -> Self {
+        let text = open_files_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let mut open = Self::from_text(&text, project);
+        open.tabs.retain(|p| p.is_file());
+        open.active = open.active.filter(|p| p.is_file()).or_else(|| open.tabs.last().cloned());
+        open
+    }
+
+    pub fn save(&self, project: &Path) -> FileResult<()> {
+        let file = open_files_file()
+            .ok_or("there is no folder for settings; set HOME (APPDATA on Windows) and start Orbit again")?;
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let old = std::fs::read_to_string(&file).unwrap_or_default();
+        std::fs::write(&file, self.to_text(&old, project)).map_err(|e| format!("cannot write {}: {e}", file.display()))
+    }
+}
+
+fn open_files_file() -> Option<PathBuf> {
+    Some(crate::look::config_dir(|v| std::env::var_os(v), std::env::consts::OS)?.join("open-files"))
+}
+
+/// Projects whose choice of devices is kept.
+const RUN_CHOICES_MAX: usize = 100;
+
+/// `text` as (project, its lines): a project starts with `=` and its folder.
+fn choice_sections(text: &str) -> Vec<(&Path, Vec<&str>)> {
+    let mut sections: Vec<(&Path, Vec<&str>)> = Vec::new();
+    for line in text.lines() {
+        match (line.strip_prefix('='), sections.last_mut()) {
+            (Some(project), _) => sections.push((Path::new(project), Vec::new())),
+            (None, Some((_, lines))) => lines.push(line),
+            (None, None) => {}
+        }
+    }
+    sections
+}
+
+fn choice_from_text(text: &str, project: &Path) -> RunOn {
+    let mut choice = RunOn::default();
+    let sections = choice_sections(text);
+    let mine = sections.iter().find(|(p, _)| *p == project);
+    for (key, value) in mine.iter().flat_map(|(_, lines)| lines).filter_map(|l| l.split_once(' ')) {
+        match key {
+            "device" => choice.devices.push(value.into()),
+            "order" => choice.order = value.parse::<Order>().ok(),
+            "start" => choice.start = value.parse::<Window>().ok(),
+            "stop_after" => choice.stop_after = value.parse().ok(),
+            "same_test" => choice.same_test = value.parse().ok(),
+            _ => {}
+        }
+    }
+    choice
+}
+
+/// `text` with the choice of `project` replaced by this one; other projects keep theirs.
+fn choice_to_text(choice: &RunOn, text: &str, project: &Path) -> String {
+    let mut out = Vec::new();
+    if !choice.is_empty() {
+        out.push(format!("={}", project.display()));
+        out.extend(choice.devices.iter().map(|d| format!("device {d}")));
+        out.extend(choice.order.map(|o| format!("order {o}")));
+        out.extend(choice.start.map(|w| format!("start {w}")));
+        out.extend(choice.stop_after.map(|b| format!("stop_after {b}")));
+        out.extend(choice.same_test.map(|b| format!("same_test {b}")));
+    }
+    let others = choice_sections(text).into_iter().filter(|(p, _)| *p != project).take(RUN_CHOICES_MAX - 1);
+    for (other, lines) in others {
+        out.push(format!("={}", other.display()));
+        out.extend(lines.into_iter().map(String::from));
+    }
+    out.join("\n")
+}
+
+/// The devices chosen for the runs of `project`, and how to run on them.
+pub fn run_choice(project: &Path) -> RunOn {
+    let text = run_choices_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    choice_from_text(&text, project)
+}
+
+pub fn remember_run_choice(project: &Path, choice: &RunOn) -> FileResult<()> {
+    let file = run_choices_file()
+        .ok_or("there is no folder for settings; set HOME (APPDATA on Windows) and start Orbit again")?;
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    std::fs::write(&file, choice_to_text(choice, &old, project))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))
+}
+
+fn run_choices_file() -> Option<PathBuf> {
+    Some(crate::look::config_dir(|v| std::env::var_os(v), std::env::consts::OS)?.join("run-devices"))
+}
+
+/// The flow to show in a project where none was open: the one nearest its top folder.
+pub fn first_flow(files: &[PathBuf]) -> Option<&PathBuf> {
+    files.iter().min_by_key(|p| (p.components().count(), p.as_path()))
 }
 
 fn recent_file() -> Option<PathBuf> {
@@ -344,7 +492,8 @@ pub fn named_in(text: &str, files: &[PathBuf]) -> Vec<(std::ops::Range<usize>, P
             text.find(&name).map(|at| (at..at + name.len(), f.clone()))
         })
         .collect();
-    found.sort_by_key(|(r, _)| r.start);
+    // The longest first: `run-2` is not `run` with something after it.
+    found.sort_by_key(|(r, _)| (r.start, std::cmp::Reverse(r.end)));
     found.dedup_by_key(|(r, _)| r.start);
     found
 }
@@ -352,6 +501,32 @@ pub fn named_in(text: &str, files: &[PathBuf]) -> Vec<(std::ops::Range<usize>, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_files_are_kept_per_project() {
+        let (a, b) = (Path::new("/w/a"), Path::new("/w/b"));
+        let open = |tabs: &[&str], active: Option<&str>| OpenFiles {
+            tabs: tabs.iter().map(PathBuf::from).collect(),
+            active: active.map(PathBuf::from),
+        };
+        let in_a = open(&["/w/a/one.yaml", "/w/a/sub/two.yaml"], Some("/w/a/sub/two.yaml"));
+        let in_b = open(&["/w/b/x.yaml"], None);
+        let text = in_b.to_text(&in_a.to_text("", a), b);
+        assert_eq!(OpenFiles::from_text(&text, a), in_a);
+        assert_eq!(OpenFiles::from_text(&text, b), in_b);
+        // Closing every tab forgets this project's files only.
+        let text = OpenFiles::default().to_text(&text, a);
+        assert_eq!(OpenFiles::from_text(&text, a), OpenFiles::default());
+        assert_eq!(OpenFiles::from_text(&text, b), in_b);
+        assert_eq!(OpenFiles::from_text("\n?\nnonsense\n", a), OpenFiles::default());
+    }
+
+    #[test]
+    fn the_first_flow_is_the_one_nearest_the_top() {
+        let files: Vec<PathBuf> = ["/w/a/a/deep.yaml", "/w/a/main.yaml", "/w/a/other.yaml"].map(PathBuf::from).into();
+        assert_eq!(first_flow(&files), Some(&files[1]));
+        assert_eq!(first_flow(&[]), None);
+    }
 
     #[test]
     fn an_icon_opens_the_last_project_or_the_orbit_folder() {
@@ -516,7 +691,39 @@ mod tests {
         let found = named_in(&text, &[b.clone(), a.clone(), PathBuf::from("/p/other.png")]);
         let names: Vec<_> = found.iter().map(|(r, p)| (&text[r.clone()], p.clone())).collect();
         assert_eq!(names, [("/p/recordings/iPad mini-1.mp4", a.clone()), ("/p/recordings/iPad mini-2.mp4", b)]);
+        // Of two runs in the same second, the second one's folder starts with the first one's name.
+        let (one, two) = (PathBuf::from("/p/runs/a"), PathBuf::from("/p/runs/a-2"));
+        assert_eq!(named_in("run saved: /p/runs/a-2", &[one, two.clone()]), [(11..22, two)]);
         // Only what Orbit saved: any other path in a message stays text.
         assert_eq!(named_in("the app says /etc/hosts", &[a]), []);
+    }
+
+    #[test]
+    fn a_run_choice_is_kept_per_project() {
+        let (a, b) = (Path::new("/w/a"), Path::new("/w/b"));
+        let in_a = RunOn {
+            devices: vec!["Sam's \"big\" phone".into(), "=Pixel 9a".into()],
+            order: Some(Order::OneByOne),
+            start: Some(Window::Shown),
+            stop_after: Some(true),
+            same_test: Some(true),
+        };
+        let in_b = RunOn { devices: vec!["iPad".into()], same_test: Some(false), ..RunOn::default() };
+        let text = choice_to_text(&in_b, &choice_to_text(&in_a, "", a), b);
+        assert_eq!(choice_from_text(&text, a), in_a);
+        assert_eq!(choice_from_text(&text, b), in_b);
+        assert_eq!(choice_from_text(&text, Path::new("/w")), RunOn::default());
+        // Choosing nothing forgets this project only.
+        let text = choice_to_text(&RunOn::default(), &text, a);
+        assert_eq!(choice_from_text(&text, a), RunOn::default());
+        assert_eq!(choice_from_text(&text, b), in_b);
+        assert!(!text.contains("/w/a"), "{text}");
+    }
+
+    #[test]
+    fn a_damaged_run_choice_is_left_out() {
+        let text = "device lost\n=/w/a\norder sideways\nnonsense\ndevice iPad\nstop_after maybe\n";
+        let kept = choice_from_text(text, Path::new("/w/a"));
+        assert_eq!(kept, RunOn { devices: vec!["iPad".into()], ..RunOn::default() });
     }
 }

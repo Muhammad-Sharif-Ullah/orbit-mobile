@@ -11,6 +11,7 @@
 //! caller's future is dropped (Ctrl-C, UI Stop, step timeout).
 
 pub mod agent;
+pub mod app_log;
 mod film;
 pub mod perf;
 mod text;
@@ -25,7 +26,7 @@ use orbit_adb::{Adb, AdbError, LONG, SHORT};
 use orbit_core::{DeviceId, DeviceInfo, DeviceStatus, Hierarchy, Platform, Point};
 use orbit_driver::{
     Driver, DriverError, FingerPhase, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result,
-    SystemAlert,
+    SystemAlert, in_use,
 };
 
 pub use text::{escape_input_text, shell_quote};
@@ -51,6 +52,12 @@ struct AgentSlot {
     state: tokio::sync::Mutex<AgentState>,
     /// The last screen read came from the agent (which does not wait for idle).
     active: AtomicBool,
+    /// The connection for live pictures. Started by the first one, so only for a live screen.
+    pictures: tokio::sync::Mutex<AgentState>,
+    /// Live pictures come over that connection now.
+    apart: AtomicBool,
+    /// Held while one of the two starts: both may have to put the jar on the device.
+    starting: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -93,6 +100,9 @@ impl AndroidDriver {
                 enabled,
                 state: tokio::sync::Mutex::new(state),
                 active: AtomicBool::new(false),
+                pictures: tokio::sync::Mutex::new(AgentState::Idle),
+                apart: AtomicBool::new(false),
+                starting: tokio::sync::Mutex::default(),
             }),
             rotation: Arc::default(),
             location_set: Arc::default(),
@@ -130,6 +140,50 @@ impl AndroidDriver {
         }
     }
 
+    /// The phone's small picture, or a full one when it gave none.
+    async fn jpeg_or_screenshot(&self, b64: Option<Vec<u8>>) -> Result<Frame> {
+        if let Some(b64) = b64
+            && let Ok(bytes) = orbit_core::base64_decode(&String::from_utf8_lossy(&b64))
+            && bytes.starts_with(&[0xff, 0xd8])
+        {
+            return Ok(Frame { bytes, format: FrameFormat::Jpeg });
+        }
+        Ok(Frame { bytes: self.screenshot().await?, format: FrameFormat::Png })
+    }
+
+    async fn start(&self, program: agent::Program) -> std::result::Result<agent::AgentConn, agent::AgentError> {
+        let _one = self.agent.starting.lock().await;
+        agent::AgentConn::start(&self.adb, self.serial(), program).await
+    }
+
+    /// A live picture that waits for no step. `None`: take it the way the agent does.
+    async fn live_picture(&self, request: &str) -> Option<Vec<u8>> {
+        if !self.agent.enabled {
+            return None;
+        }
+        let mut state = self.agent.pictures.lock().await;
+        for attempt in 0..2 {
+            if matches!(*state, AgentState::Idle) {
+                *state = match self.start(agent::Program::Pictures).await {
+                    Ok(conn) => AgentState::Running(Box::new(conn)),
+                    Err(e) => AgentState::Off(e.to_string()),
+                };
+            }
+            let AgentState::Running(conn) = &mut *state else { break };
+            match conn.request(request, SHORT).await {
+                Ok(body) => {
+                    self.agent.apart.store(true, Ordering::Relaxed);
+                    return Some(body);
+                }
+                // The screen is off, for example: it may be on for the next one.
+                Err(agent::AgentError::Remote(_)) => break,
+                Err(e) => *state = if attempt == 0 { AgentState::Idle } else { AgentState::Off(e.to_string()) },
+            }
+        }
+        self.agent.apart.store(false, Ordering::Relaxed);
+        None
+    }
+
     async fn agent(&self, op: &str, line: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
         if !self.agent.enabled {
             return Ok(None);
@@ -137,7 +191,7 @@ impl AndroidDriver {
         let mut state = self.agent.state.lock().await;
         for attempt in 0..2 {
             if matches!(*state, AgentState::Idle) {
-                match agent::AgentConn::start(&self.adb, self.serial()).await {
+                match self.start(agent::Program::Agent).await {
                     Ok(conn) => *state = AgentState::Running(Box::new(conn)),
                     Err(e) => {
                         *state = AgentState::Off(e.to_string());
@@ -179,34 +233,48 @@ impl AndroidDriver {
         self.adb.shell(self.serial(), cmd, timeout).await.map_err(|e| self.map(op, e))
     }
 
-    /// Recent frames of `app`'s screen layer. The layer is looked up again when it shows none.
-    async fn frames(&self, app: &str) -> Option<orbit_driver::Frames> {
-        let read = |name: String| async move {
-            let out = self
-                .sh("performance", &format!("dumpsys SurfaceFlinger --latency {}", shell_quote(&name)), SHORT)
-                .await
-                .ok()?;
-            perf::latency(&out)
-        };
-        let known = self.layer.lock().await.clone().filter(|(a, _)| a == app).map(|(_, l)| l);
-        if let Some(name) = known
-            && let Some((refresh, presents)) = read(name).await
-            && !presents.is_empty()
-        {
-            return Some(orbit_driver::Frames { refresh_ns: refresh, presents });
+    async fn frames_of(&self, layer: &str) -> Option<orbit_driver::Frames> {
+        let script = format!("dumpsys SurfaceFlinger --latency {}", shell_quote(layer));
+        let out = self.sh("performance", &script, SHORT).await.ok()?;
+        perf::latency(&out).map(|(refresh_ns, presents)| orbit_driver::Frames { refresh_ns, presents })
+    }
+
+    /// Recent frames of the layer `app` drew into at the last reading, with its name.
+    async fn known_frames(&self, app: &str) -> Option<(String, orbit_driver::Frames)> {
+        let (_, layer) = self.layer.lock().await.clone().filter(|(a, _)| a == app)?;
+        let frames = self.frames_of(&layer).await?;
+        Some((layer, frames))
+    }
+
+    /// Recent frames of `app`'s screen layer, with those `before` had, or why there are none.
+    /// The layer is looked up again when it shows none.
+    async fn frames(
+        &self,
+        app: &str,
+        before: Option<(String, orbit_driver::Frames)>,
+    ) -> std::result::Result<orbit_driver::Frames, &'static str> {
+        if let Some((layer, now)) = self.known_frames(app).await {
+            let first = before.filter(|(l, _)| *l == layer).map(|(_, f)| f.presents).unwrap_or_default();
+            return Ok(orbit_driver::Frames { presents: perf::together(first, now.presents), ..now });
         }
-        let list = self.sh("performance", "dumpsys SurfaceFlinger --list", SHORT).await.ok()?;
-        let mut best: Option<(String, u64, Vec<i64>)> = None;
-        for name in perf::layers(&list, app).into_iter().take(4) {
-            if let Some((refresh, presents)) = read(name.clone()).await
-                && best.as_ref().is_none_or(|b| presents.len() > b.2.len())
+        let none = "no screen layer of the app was found";
+        let list = self.sh("performance", "dumpsys SurfaceFlinger --list", SHORT).await.map_err(|_| none)?;
+        let layers = perf::layers(&list, app);
+        if layers.is_empty() {
+            return Err(none);
+        }
+        let mut best: Option<(String, orbit_driver::Frames)> = None;
+        for name in layers.into_iter().take(4) {
+            if let Some(f) = self.frames_of(&name).await
+                && best.as_ref().is_none_or(|(_, b)| f.presents.len() > b.presents.len())
             {
-                best = Some((name, refresh, presents));
+                best = Some((name, f));
             }
         }
-        let (name, refresh, presents) = best?;
+        let (name, frames) =
+            best.ok_or("the device told of none; it tells of the newest only after more were drawn")?;
         *self.layer.lock().await = Some((app.to_string(), name));
-        Some(orbit_driver::Frames { refresh_ns: refresh, presents })
+        Ok(frames)
     }
 
     async fn ensure_installed(&self, app: &str) -> Result<()> {
@@ -437,6 +505,10 @@ pub fn parse_screen_state(power: &str, window: &str) -> (Option<bool>, Option<bo
 impl Driver for AndroidDriver {
     fn id(&self) -> &DeviceId {
         &self.id
+    }
+
+    fn in_use_folder(&self) -> Option<std::path::PathBuf> {
+        Some(in_use::folder())
     }
 
     fn platform(&self) -> Platform {
@@ -686,14 +758,31 @@ impl Driver for AndroidDriver {
     }
 
     async fn preview_frame(&self) -> Result<Frame> {
-        // The agent's JPEG (≈30–60 ms) instead of `screencap` + PNG over adb (≈400–600 ms).
-        if let Ok(Some(b64)) = self.agent("preview_frame", &format!("FRAME {PREVIEW_WIDTH} 70"), SHORT).await
-            && let Ok(bytes) = orbit_core::base64_decode(&String::from_utf8_lossy(&b64))
-            && bytes.starts_with(&[0xff, 0xd8])
-        {
-            return Ok(Frame { bytes, format: FrameFormat::Jpeg });
-        }
-        Ok(Frame { bytes: self.screenshot().await?, format: FrameFormat::Png })
+        // A mirrored screen (about 30 a second, apart from steps), else the agent's JPEG (≈60 ms),
+        // else `screencap` + PNG over adb (≈400–600 ms).
+        let request = format!("FRAME {PREVIEW_WIDTH} 70");
+        let b64 = match self.live_picture(&request).await {
+            Some(b64) => Some(b64),
+            None => self.agent("preview_frame", &request, SHORT).await.ok().flatten(),
+        };
+        self.jpeg_or_screenshot(b64).await
+    }
+
+    fn pictures_apart(&self) -> bool {
+        self.agent.apart.load(Ordering::Relaxed)
+    }
+
+    async fn picture(&self) -> Result<Frame> {
+        // For the record of a run: taken now, not prepared a moment ago.
+        let b64 = self.agent("picture", &format!("FRAME {PREVIEW_WIDTH} 70"), SHORT).await.ok().flatten();
+        self.jpeg_or_screenshot(b64).await
+    }
+
+    async fn app_version(&self, app: &str) -> Result<Option<String>> {
+        check_package(app)?;
+        let cmd = format!("dumpsys package {} | grep -m 1 versionName=", shell_quote(app));
+        // `grep` finds nothing for an app that is not installed.
+        Ok(self.sh("app version", &cmd, SHORT).await.ok().and_then(|out| parse_version(&out)))
     }
 
     async fn launch_app(&self, app: &str, options: &LaunchOptions) -> Result<()> {
@@ -874,45 +963,49 @@ impl Driver for AndroidDriver {
     async fn app_stats(&self, app: &str) -> Result<orbit_driver::AppStats> {
         check_package(app)?;
         let q = shell_quote(app);
-        // One round trip for everything but frames. Sections are split by a marker line.
+        // One round trip for everything but frames. Sections are split by a marker line. An app
+        // may run in several processes: all of its user id, or `app` and `app:name` when it
+        // shares that id with other apps. Not running, only its bytes are read: they count on
+        // over a start. `--local`: without it the app itself is asked, and cleans up its memory
+        // (a garbage collection) every time.
         let script = format!(
-            "pid=$(pidof {q} | cut -d' ' -f1); if [ -z \"$pid\" ]; then echo ORBIT_NOPID; exit 0; fi; \
-             cat /proc/$pid/stat; echo ORBIT_SPLIT; getconf CLK_TCK 2>/dev/null || echo 100; echo ORBIT_SPLIT; \
-             uid=$(stat -c %u /proc/$pid); echo $uid; echo ORBIT_SPLIT; \
-             dumpsys meminfo $pid | grep -m2 -E 'TOTAL PSS:|^ *TOTAL '; echo ORBIT_SPLIT; \
+            "app={q}; pid=$(pidof $app | cut -d' ' -f1); \
+             if [ -n \"$pid\" ]; then uid=$(stat -c %u /proc/$pid); else echo ORBIT_NOPID; \
+             uid=$(cmd package list packages -U --user $(am get-current-user) $app 2>/dev/null | sed -n \"s/^package:$app uid:\\([0-9]*\\).*/\\1/p\"); fi; \
+             if [ -z \"$uid\" ]; then exit 0; fi; \
+             all=$(cmd package list packages --user $((uid / 100000)) --uid $uid 2>/dev/null); \
+             own=; if [ $((uid % 100000)) -ge 10000 ] && [ \"$(echo \"$all\" | grep -c '^package:')\" = 1 ]; then own=$uid; fi; \
+             ids=; if [ -n \"$pid\" ]; then \
+             ids=$(ps -A -o PID=,UID=,NAME= | while read p u n; do case \"$u $n\" in \"$own \"*|*\" $app\"|*\" $app:\"*) echo $p;; esac; done); fi; \
+             for p in $ids; do cat /proc/$p/stat 2>/dev/null; done; echo ORBIT_SPLIT; cat /proc/uptime 2>/dev/null; echo ORBIT_SPLIT; \
+             total() {{ dumpsys meminfo \"$@\" </dev/null | grep -m2 -E 'TOTAL PSS:|^ *TOTAL '; }}; \
+             for p in $ids; do echo ORBIT_PROC; total --local $p || total $p; done; \
+             echo ORBIT_SPLIT; getconf CLK_TCK 2>/dev/null || echo 100; echo ORBIT_SPLIT; \
+             echo $uid; echo ORBIT_SPLIT; echo \"$all\"; echo ORBIT_SPLIT; \
              dumpsys netstats | grep -A100000 'mAppUidStatsMap:$' | grep -m3 -E 'mAppUidStatsMap:$|uid rxBytes|^ *'$uid' '; echo ORBIT_SPLIT; \
-             grep ' '$uid' ' /proc/net/xt_qtaguid/stats 2>/dev/null; true"
+             grep ' '$uid' ' /proc/net/xt_qtaguid/stats 2>/dev/null; echo ORBIT_SPLIT; \
+             head -n1 /proc/net/tcp >/dev/null 2>&1 || echo ORBIT_CLOSED; \
+             cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | grep ' '$uid' '; true"
         );
-        let out = self.sh("performance", &script, LONG).await?;
-        if out.contains("ORBIT_NOPID") {
-            return Err(DriverError::Command {
-                device: self.id.clone(),
-                op: "performance".into(),
-                detail: format!("{app} is not running. Start it (a `launch` step) to measure it"),
-            });
-        }
-        let parts: Vec<&str> = out.split("ORBIT_SPLIT").collect();
-        let part = |i: usize| parts.get(i).copied().unwrap_or("");
-        let tps = part(1).trim().parse().unwrap_or(100);
-        let uid: Option<u32> = part(2).trim().parse().ok();
-        let mut stats = orbit_driver::AppStats {
-            cpu_time: perf::cpu_time(part(0), tps).unwrap_or_default(),
-            memory: perf::memory_pss(part(3)).unwrap_or(0),
-            ..Default::default()
-        };
-        let net = uid.and_then(|u| perf::uid_bytes(part(4), u).or_else(|| perf::qtaguid_bytes(part(5), u)));
-        match net {
-            Some((rx, tx)) => {
-                stats.rx = Some(rx);
-                stats.tx = Some(tx);
+        // Frames before and after the rest, so that few are lost while it is read.
+        let (out, before) = tokio::join!(self.sh("performance", &script, LONG), self.known_frames(app));
+        let out = out?;
+        let mut stats = match perf::reading(&out, app) {
+            perf::Reading::Running(stats) => stats,
+            perf::Reading::NotRunning(net) => {
+                return Err(DriverError::AppNotRunning { device: self.id.clone(), app: app.into(), net });
             }
-            None => stats.missing.push("network: this Android does not count bytes per app for the shell".into()),
-        }
-        stats.frames = self.frames(app).await;
-        if stats.frames.is_none() {
-            stats.missing.push("frames: no screen layer of the app was found".into());
+        };
+        match self.frames(app, before).await {
+            Ok(frames) => stats.frames = Some(frames),
+            Err(why) => stats.missing.push(format!("frames: {why}")),
         }
         Ok(stats)
+    }
+
+    async fn app_log(&self, app: &str) -> Result<Box<dyn orbit_driver::AppLog>> {
+        check_package(app)?;
+        Ok(Box::new(app_log::AndroidLog::open(self.adb.clone(), &self.id, app).await?))
     }
 
     async fn close(&self) -> Result<()> {
@@ -921,6 +1014,11 @@ impl Driver for AndroidDriver {
             conn.quit().await;
         }
         drop(state);
+        let mut pictures = self.agent.pictures.lock().await;
+        if let AgentState::Running(conn) = std::mem::replace(&mut *pictures, AgentState::Idle) {
+            conn.quit().await;
+        }
+        drop(pictures);
         if let Some((auto, user)) = self.rotation.lock().await.take() {
             self.sh("rotate", &set_rotation(&auto, &user), SHORT).await?;
         }
@@ -940,6 +1038,12 @@ struct Rotation {
     user: String,
     /// Not in the direction the device was made for.
     turned: bool,
+}
+
+/// `1.2.3` from `    versionName=1.2.3`.
+fn parse_version(out: &str) -> Option<String> {
+    let v = out.trim().strip_prefix("versionName=")?.trim();
+    (!v.is_empty() && v != "null").then(|| v.to_string())
 }
 
 /// Reads the answer to [`ROTATION_PROBE`], e.g. `1`, `0`, `init=1080x2424 420dpi cur=2424x1080 …`.
@@ -1001,6 +1105,73 @@ pub async fn list_devices(adb: &Adb) -> std::result::Result<Vec<DeviceInfo>, Adb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pretend `adb`: the agent needs 3 s for every answer, the pictures come at once.
+    #[cfg(unix)]
+    fn pretend_adb(dir: &std::path::Path, pictures: &str) -> Adb {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("adb");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *agent.Pictures*) {pictures};;\n\
+             *agent.Agent*) echo 'READY 1'; while read -r l; do sleep 3; printf 'OK 4\\n/9j/'; done;;\n\
+             *'test -f'*) echo present;;\nesac\n"
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Adb::at(path)
+    }
+
+    /// The live screen stood still while a step used the phone: both shared one connection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_pictures_do_not_wait_for_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let adb = pretend_adb(dir.path(), "echo 'READY 1'; while read -r l; do printf 'OK 4\\n/9j/'; done");
+        let d = AndroidDriver::with_agent(adb, "pretend", true);
+        let step = tokio::spawn({
+            let d = d.clone();
+            async move { d.agent("step", "TAP 1 1", LONG).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        let frame = d.preview_frame().await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert_eq!(frame.bytes, [0xff, 0xd8, 0xff]);
+        assert!(d.pictures_apart());
+        step.await.unwrap().unwrap();
+    }
+
+    /// A phone that does not allow mirroring still shows its screen, the slower way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_mirroring_the_agent_takes_the_live_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = AndroidDriver::with_agent(pretend_adb(dir.path(), "echo 'FAILED no mirror'"), "pretend", true);
+        assert_eq!(d.preview_frame().await.unwrap().bytes, [0xff, 0xd8, 0xff]);
+        assert!(!d.pictures_apart());
+    }
+
+    /// Some phones give no picture until the screen moves: the mirror takes over from then on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mirror_without_a_first_picture_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let late =
+            "echo 'READY 1'; read -r l; echo 'ERR no picture yet'; while read -r l; do printf 'OK 4\\n/9j/'; done";
+        let d = AndroidDriver::with_agent(pretend_adb(dir.path(), late), "pretend", true);
+        assert_eq!(d.preview_frame().await.unwrap().bytes, [0xff, 0xd8, 0xff]);
+        assert!(!d.pictures_apart());
+        assert_eq!(d.preview_frame().await.unwrap().bytes, [0xff, 0xd8, 0xff]);
+        assert!(d.pictures_apart());
+    }
+
+    #[test]
+    fn reads_the_version_of_an_app() {
+        assert_eq!(parse_version("    versionName=1.4.0 (12)\n").as_deref(), Some("1.4.0 (12)"));
+        assert_eq!(parse_version("    versionName=null\n"), None);
+        assert_eq!(parse_version(""), None);
+    }
 
     #[test]
     fn rotation_is_read_from_the_settings_and_the_screen_size() {

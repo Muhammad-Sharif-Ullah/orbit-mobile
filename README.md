@@ -27,7 +27,11 @@ steps:
 - **Record instead of write.** Use the app; the steps appear as you go. Passwords are saved as `${PASSWORD}`, never as text.
 - **No sleeps.** Every step waits until its element is there and the screen has stopped moving.
 - **One format for Android and iOS.** Phones, emulators, iOS simulators, iPhones and iPads.
-- **Many devices at once.** Run every test on every device, or split the tests between them.
+- **Many devices at once.** Run every test on every device, or split the tests between them, together or one by one.
+- **Starts your simulators and emulators.** With their window, or without one, and turns them off after the run.
+- **See what the app did.** Keep a run and open it in Analytics: each step on every device, pictures, CPU, memory, data,
+  slow frames, the app's own log, crashes and servers. What could not be measured is said, never guessed.
+- **Claude can write the tests.** Copy [`skills/orbit`](skills/orbit) into `.claude/skills` of your project.
 - **Ready for CI.** One small program (about 3 MB), clear exit codes, and JSON, JUnit and HTML reports.
 - **Try it with no phone.** A simulated phone is built in, so you can learn and develop without a device.
 - **Private.** Your tests and screens stay on your computer; there is no account and no cloud.
@@ -155,6 +159,9 @@ orbit run tests/login.yaml                        # on the connected device
 orbit run tests/login.yaml --env PASSWORD=secret  # fill in a value the test asks for
 orbit inspect                                     # what is on the screen, and how to name it in a test
 orbit run tests/login.yaml --perf                 # also CPU, memory, data and janky frames
+orbit run tests/login.yaml --save-log             # keep the whole run, to open in Analytics
+orbit devices --all                               # also simulators and emulators that are off
+orbit run tests/login.yaml -d Pixel_9a --start hidden --stop-after   # start one without a window, then turn it off
 ```
 
 ## Run it in CI
@@ -174,13 +181,13 @@ for a device problem. A ready GitHub Actions file, which downloads Orbit by itse
 | See-through window | ✅ | ✅ ¹ | where the desktop supports blur |
 
 ¹ Checked by automatic tests that open the real app with a simulated phone; not yet used by hand with a real one.<br>
-² Early: Orbit guides you through the setup (cable, and an Apple ID in Xcode), but a whole test on a real iPhone is not confirmed yet.
+² Early: Orbit guides you through the setup (cable, and an Apple ID in Xcode), and a whole login test passes on a real iPad. A real iPhone is not confirmed yet.
 
-Orbit is young (version 0.2) and the test format may still grow. Bug reports are welcome.
+Orbit is young (version 0.3) and the test format may still grow. Bug reports are welcome.
 
 ## Documentation
 
-[Desktop app](docs/DESKTOP.md) · [Test format](docs/FLOW_FORMAT.md) · [Finding elements](docs/SELECTORS.md) ·
+[Desktop app](docs/DESKTOP.md) · [Test format](docs/FLOW_FORMAT.md) · [Finding elements](docs/SELECTORS.md) · [Servers and API calls](docs/NETWORK_LINES.md) ·
 [iOS](docs/IOS.md) · [CI](docs/CI.md) · [What Orbit promises](docs/ROBUSTNESS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
 ## Develop

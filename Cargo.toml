@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*", "xtask"]
 default-members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
@@ -25,6 +25,7 @@ orbit-mock = { path = "crates/mock-driver" }
 orbit-runner = { path = "crates/runner" }
 orbit-scheduler = { path = "crates/scheduler" }
 orbit-report = { path = "crates/report" }
+orbit-runlog = { path = "crates/runlog" }
 orbit-studio = { path = "crates/studio" }
 orbit-flow = { path = "crates/flow" }
 
@@ -40,6 +41,7 @@ rhai = { version = "1.27", default-features = false, features = ["std", "sync", 
 csv = "1.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+png = "0.18"
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
 clap_mangen = "0.3"

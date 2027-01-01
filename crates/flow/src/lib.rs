@@ -10,6 +10,7 @@ pub mod eval;
 pub mod load;
 pub mod parse;
 pub mod resolve;
+pub mod run_on;
 pub mod suggest;
 pub mod template;
 
@@ -19,6 +20,7 @@ pub use edit::{EditError, FlowDoc};
 pub use eval::{Scope, Value};
 pub use load::{FlowSet, load};
 pub use parse::{STEP_KEYS, parse_file, parse_flow};
+pub use run_on::{Order, RunOn, Window, parse_devices_file};
 pub use template::Template;
 
 /// The JSON Schema for flow files, for editors.

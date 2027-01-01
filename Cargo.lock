@@ -3921,7 +3921,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbit-adb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "orbit-core",
  "thiserror 2.0.21",
@@ -3930,19 +3930,20 @@ dependencies = [
 
 [[package]]
 name = "orbit-android"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "orbit-adb",
  "orbit-core",
  "orbit-driver",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
 
 [[package]]
 name = "orbit-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3956,6 +3957,7 @@ dependencies = [
  "orbit-ios",
  "orbit-mock",
  "orbit-report",
+ "orbit-runlog",
  "orbit-runner",
  "orbit-scheduler",
  "orbit-studio",
@@ -3966,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "regex-lite",
@@ -3977,19 +3979,25 @@ dependencies = [
 
 [[package]]
 name = "orbit-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "gpui",
  "gpui_platform",
  "image",
+ "jiff",
  "orbit-core",
  "orbit-driver",
  "orbit-flow",
+ "orbit-mock",
+ "orbit-report",
+ "orbit-runlog",
  "orbit-runner",
  "orbit-scheduler",
  "orbit-studio",
  "resvg",
+ "serde_json",
  "tokio",
  "tokio-util",
  "winresource",
@@ -3998,16 +4006,17 @@ dependencies = [
 
 [[package]]
 name = "orbit-driver"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "orbit-core",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
 name = "orbit-flow"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "csv",
  "orbit-core",
@@ -4021,7 +4030,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-ios"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "orbit-core",
@@ -4033,7 +4042,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-mock"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "orbit-core",
@@ -4045,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-report"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "orbit-core",
  "orbit-runner",
@@ -4055,14 +4064,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "orbit-runner"
-version = "0.2.0"
+name = "orbit-runlog"
+version = "0.3.0"
 dependencies = [
+ "orbit-core",
+ "orbit-runner",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "orbit-runner"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
  "orbit-core",
  "orbit-driver",
  "orbit-flow",
  "orbit-mock",
+ "png",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -4070,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-scheduler"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "orbit-core",
  "orbit-driver",
@@ -4083,8 +4106,10 @@ dependencies = [
 
 [[package]]
 name = "orbit-studio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "async-trait",
+ "crc32fast",
  "image",
  "orbit-adb",
  "orbit-android",
@@ -4093,8 +4118,11 @@ dependencies = [
  "orbit-flow",
  "orbit-ios",
  "orbit-mock",
+ "orbit-report",
+ "orbit-runlog",
  "orbit-runner",
  "orbit-scheduler",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -7086,7 +7114,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "y4m"

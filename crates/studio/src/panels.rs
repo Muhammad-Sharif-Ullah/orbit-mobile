@@ -40,6 +40,8 @@ pub struct Panels {
 /// The editor keeps at least this much.
 const EDITOR_MIN: f32 = 300.;
 const PREVIEW_MIN: f32 = 240.;
+/// The bottom panel's tabs and a line.
+const BOTTOM_MIN: f32 = 80.;
 /// The folded sidebar: its icons stay.
 pub const SIDEBAR_FOLDED: f32 = 52.;
 
@@ -67,7 +69,7 @@ impl Panels {
             Split::Left => self.left = v.clamp(160., 520.),
             Split::Preview => self.preview = Some(v.clamp(PREVIEW_MIN, 1600.)),
             Split::Props => self.props = v.clamp(200., 520.),
-            Split::Bottom => self.bottom = v.clamp(80., 700.),
+            Split::Bottom => self.bottom = v.clamp(BOTTOM_MIN, 700.),
             Split::Tree => self.tree = v.clamp(90., 1200.),
         }
     }
@@ -77,12 +79,26 @@ impl Panels {
         if self.left_open { self.left } else { SIDEBAR_FOLDED }
     }
 
+    /// How high the bottom panel is when it shares `room` with what is above it.
+    pub fn bottom_in(&self, room: f32, many_devices: bool) -> f32 {
+        // The code's tabs, its buttons and a few lines; many devices have a title above them.
+        let above = if many_devices { 340. } else { 240. };
+        self.bottom.min((room - above).max(BOTTOM_MIN))
+    }
+
+    /// Is there room for the Inspector beside the code and the device?
+    pub fn inspector_fits(&self, window_w: f32) -> bool {
+        window_w >= self.sidebar() + self.props + EDITOR_MIN + PREVIEW_MIN
+    }
+
     /// The preview's width in a window `window_w` wide, when the device's picture (width over
     /// height) may be `picture_h` tall and `beside` pixels are needed next to it.
     pub fn preview_width(&self, window_w: f32, picture_h: f32, aspect: f32, beside: f32) -> f32 {
         let left = self.sidebar();
         let props = if self.props_open { self.props } else { 0. };
-        let room = (window_w - left - props - EDITOR_MIN).max(PREVIEW_MIN);
+        // Where not all fit and the Inspector is open, the code gives way to the device.
+        let editor = if self.props_open && !self.inspector_fits(window_w) { 0. } else { EDITOR_MIN };
+        let room = (window_w - left - props - editor).max(PREVIEW_MIN);
         self.preview.unwrap_or(picture_h * aspect + beside).clamp(PREVIEW_MIN, room)
     }
 
@@ -123,41 +139,6 @@ impl Panels {
     }
 }
 
-/// Which columns the device table has room for. What has none moves under the device's name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceTable {
-    pub os: bool,
-    pub kind: bool,
-    pub id: bool,
-}
-
-impl DeviceTable {
-    pub const STATUS: f32 = 110.;
-    pub const OS: f32 = 110.;
-    pub const KIND: f32 = 100.;
-    pub const ID: f32 = 220.;
-    pub const ACTIONS: f32 = 194.;
-    pub const GAP: f32 = 12.;
-    /// The padding and border at both sides.
-    const SIDES: f32 = 34.;
-
-    /// For a table `room` wide.
-    pub fn new(room: f32) -> Self {
-        let mut t = Self { os: true, kind: true, id: true };
-        t.id = t.name_width(room) >= 160.;
-        t.kind = t.name_width(room) >= 160.;
-        t.os = t.name_width(room) >= 130.;
-        t
-    }
-
-    /// What is left for the device's name.
-    pub fn name_width(&self, room: f32) -> f32 {
-        let optional = [(self.os, Self::OS), (self.kind, Self::KIND), (self.id, Self::ID)];
-        let taken: f32 = optional.iter().filter(|(on, _)| *on).map(|(_, w)| w + Self::GAP).sum();
-        room - Self::SIDES - Self::STATUS - Self::ACTIONS - 2. * Self::GAP - taken
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +171,20 @@ mod tests {
     }
 
     #[test]
+    fn the_bottom_panel_gives_way_in_a_short_window() {
+        let mut p = Panels::default();
+        // Room for all: the height that was chosen.
+        assert_eq!(p.bottom_in(900., false), 210.);
+        // The code keeps its 240, below the head of the view of many devices 340.
+        assert_eq!(p.bottom_in(400., false), 160.);
+        assert_eq!(p.bottom_in(500., true), 160.);
+        // Never less than its tabs and a line, and never more than was chosen.
+        assert_eq!(p.bottom_in(200., true), 80.);
+        p.set(Split::Bottom, 100.);
+        assert_eq!(p.bottom_in(400., false), 100.);
+    }
+
+    #[test]
     fn a_damaged_file_gives_the_defaults() {
         for text in ["", "left", "left=NaN\npreview=-4x", "1 2 3"] {
             assert_eq!(Panels::from_text(text), Panels::default(), "{text:?}");
@@ -201,6 +196,17 @@ mod tests {
         let p = Panels::default();
         // An iPad in a 1440 px window: the picture's 500 px plus the tools.
         assert_eq!(p.preview_width(1440., 750., 2. / 3., 80.), 580.);
+    }
+
+    #[test]
+    fn the_inspector_needs_room_beside_the_code_and_the_device() {
+        let p = Panels { left_open: false, props_open: true, ..Panels::default() };
+        let least = SIDEBAR_FOLDED + p.props + EDITOR_MIN + PREVIEW_MIN;
+        assert!(p.inspector_fits(least));
+        assert!(!p.inspector_fits(least - 1.));
+        // Open all the same: the device gets the room of the code, and nothing overlaps.
+        let w = least - 100.;
+        assert_eq!(p.preview_width(w, 4000., 1., 0.), w - SIDEBAR_FOLDED - p.props);
     }
 
     #[test]
@@ -216,23 +222,5 @@ mod tests {
         assert!(p.preview_width(1200., 800., 1.5, 80.) > with);
         // Even a tiny window leaves something to look at.
         assert!(p.preview_width(300., 800., 1.5, 80.) >= 240.);
-    }
-}
-
-#[cfg(test)]
-mod device_table {
-    use super::*;
-
-    #[test]
-    fn the_device_table_always_fits_and_names_stay_readable() {
-        // From the smallest window with the sidebar open to a very wide one.
-        for room in 440..2000 {
-            let room = room as f32;
-            let t = DeviceTable::new(room);
-            assert!(t.name_width(room) >= 75., "{room}: names get {} px", t.name_width(room));
-        }
-        assert_eq!(DeviceTable::new(1100.), DeviceTable { os: true, kind: true, id: true });
-        // The window of the report: 760 px with the sidebar folded.
-        assert_eq!(DeviceTable::new(650.), DeviceTable { os: true, kind: false, id: false });
     }
 }

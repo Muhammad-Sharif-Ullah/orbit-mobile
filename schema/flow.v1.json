@@ -82,6 +82,51 @@
       },
       "description": "Resource locks: flows sharing a name never run at the same time"
     },
+    "run_on": {
+      "description": "The devices this test runs on, each of them, and how",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/device_names"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "devices": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/device_names"
+                }
+              ]
+            },
+            "order": {
+              "enum": [
+                "together",
+                "one-by-one"
+              ],
+              "description": "All devices at once (default), or one after the other"
+            },
+            "start": {
+              "enum": [
+                "hidden",
+                "window"
+              ],
+              "description": "Start devices that are off, without or with a window; leave out to start none"
+            },
+            "stop_after": {
+              "type": "boolean",
+              "description": "Turn the devices started for the run off after it (default false)"
+            }
+          }
+        }
+      ]
+    },
     "timeout": {
       "$ref": "#/$defs/duration"
     },
@@ -113,6 +158,16 @@
     }
   },
   "$defs": {
+    "device_names": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": [
+          "string",
+          "integer"
+        ]
+      }
+    },
     "duration": {
       "description": "Duration: 500ms, 10s, 1.5s, 5m, or a number of milliseconds",
       "oneOf": [
@@ -246,6 +301,13 @@
               "enum": [
                 "android",
                 "ios"
+              ]
+            },
+            "device": {
+              "description": "`real`: a phone or tablet; `virtual`: an emulator or simulator",
+              "enum": [
+                "real",
+                "virtual"
               ]
             },
             "env": {

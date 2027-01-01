@@ -5,6 +5,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use orbit_core::DeviceId;
+use orbit_driver::in_use::{self, InUse, Using};
 use tokio::process::{Child, Command};
 
 use crate::setup::TeamState;
@@ -388,6 +390,8 @@ pub struct Runner {
     work: PathBuf,
     // Held for `kill_on_drop`. None: another Orbit's helper, used and left running.
     _child: Option<Child>,
+    // Tells other Orbits that this one is connected.
+    _in_use: Option<InUse>,
 }
 
 /// Where a running helper says how to reach it, so that a second Orbit (the app and the command
@@ -445,13 +449,14 @@ impl Runner {
     pub async fn start(host: &IosHost, on: &RunOn) -> Result<Self, String> {
         let udid = on.udid.as_str();
         let simulator = on.kind == BuildFor::Simulator;
+        let _in_use = in_use::hold(&in_use::folder(), &DeviceId::new(udid), Using::Open);
         let _starting = match share_file(udid) {
             Some(f) => crate::start_lock::acquire(&f.with_extension("lock"), START_TIMEOUT).await?,
             None => None,
         };
         if let Some((address, port)) = shared_helper(udid).await {
             let work = std::env::temp_dir().join(format!("orbit-ios-shared-{}-{udid}", std::process::id()));
-            return Ok(Self { port, address, udid: udid.to_string(), simulator, work, _child: None });
+            return Ok(Self { port, address, udid: udid.to_string(), simulator, work, _child: None, _in_use });
         }
         let xctestrun = host.xctestrun(&on.kind).await?;
         // A runner left over from a run that was killed would hold the simulator's test slot.
@@ -489,8 +494,15 @@ impl Runner {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot run xcodebuild ({e}); install Xcode"))?;
-        let mut runner =
-            Self { port, address: on.address.clone(), udid: udid.to_string(), simulator, work, _child: Some(child) };
+        let mut runner = Self {
+            port,
+            address: on.address.clone(),
+            udid: udid.to_string(),
+            simulator,
+            work,
+            _child: Some(child),
+            _in_use,
+        };
         let started = Instant::now();
         loop {
             if let Ok((200, _)) = crate::http::get(&on.address, port, "/ping", Duration::from_secs(2)).await {

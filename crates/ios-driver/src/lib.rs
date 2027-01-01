@@ -13,10 +13,12 @@
 //! build serves every simulator), from sources embedded in this crate, so nothing prebuilt is
 //! shipped. Coordinates are in points, the unit XCUITest uses; screenshots are in pixels.
 
+pub mod app_log;
 mod devicectl;
 mod film;
 mod http;
 pub mod perf;
+pub mod power;
 mod runner;
 mod setup;
 mod simctl;
@@ -24,6 +26,8 @@ mod simframes;
 mod start_lock;
 mod start_once;
 
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -32,7 +36,7 @@ use async_trait::async_trait;
 use orbit_core::{DeviceId, DeviceInfo, Hierarchy, Platform, Point};
 use orbit_driver::{
     Driver, DriverError, FingerPhase, Frame, FrameFormat, Health, Key, LaunchOptions, PermissionMode, Result,
-    SystemAlert,
+    SystemAlert, in_use,
 };
 
 pub use devicectl::{Device, list_devices, open_settings};
@@ -41,7 +45,7 @@ pub use runner::{
     signing_team, team_file,
 };
 pub use setup::{SetupFacts, TeamState, setup_facts, team_state};
-pub use simctl::{Simulator, list_simulators};
+pub use simctl::{SimError, Simulator, list_simulators, too_slow};
 
 /// What an [`IosDriver`] drives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +182,10 @@ pub struct IosDriver {
     /// The app was on its side when its tree was last read.
     on_side: Arc<AtomicBool>,
     film: film::FilmSlot,
+    /// Simulators: counts the network bytes of the measured app.
+    net: Arc<tokio::sync::Mutex<Option<perf::NetWatch>>>,
+    /// What the moments of CPU readings count from.
+    began: std::time::Instant,
     /// The simulator takes live touches.
     touch_ready: Arc<AtomicBool>,
     /// Orbit set a pretend location, to be removed on close.
@@ -206,6 +214,8 @@ impl IosDriver {
             frames: Arc::new(tokio::sync::Mutex::new(FastPreview::default())),
             on_side: Arc::default(),
             film: Arc::default(),
+            net: Arc::default(),
+            began: std::time::Instant::now(),
             touch_ready: Arc::default(),
             location_set: Arc::default(),
         }
@@ -371,6 +381,17 @@ fn detect_ios_alert(h: &Hierarchy) -> Option<SystemAlert> {
 /// UIKit's own switch for how long its animations take (1 is normal).
 const ANIMATION_SPEED: &str = "UIAnimationDragCoefficient";
 
+/// What `simctl privacy` does to an app before it starts. An app whose data is cleared also asks
+/// for everything anew, as on Android.
+fn privacy_verb(permissions: PermissionMode, clear: bool) -> Option<&'static str> {
+    match permissions {
+        PermissionMode::Keep if clear => Some("reset"),
+        PermissionMode::Keep => None,
+        PermissionMode::Grant => Some("grant"),
+        PermissionMode::Deny => Some("revoke"),
+    }
+}
+
 /// The flow's launch arguments, plus UIKit animations ten times faster: a test then waits less
 /// for pages to slide in. A flow that sets the argument itself keeps its value.
 fn simulator_args(args: &[(String, String)]) -> Vec<(String, String)> {
@@ -395,6 +416,11 @@ fn running_apps(launchctl: &str) -> Vec<String> {
     out
 }
 
+/// The pixels of a frame, copied out of the stream.
+fn plain(p: &simframes::Picture) -> Frame {
+    Frame { bytes: p.pixels.clone(), format: FrameFormat::Bgra { width: p.width, height: p.height } }
+}
+
 /// Bundle ids go into URLs and simctl arguments: keep them to the characters Apple allows.
 fn check_bundle(app: &str) -> Result<()> {
     let ok = !app.is_empty() && app.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
@@ -409,6 +435,10 @@ fn check_bundle(app: &str) -> Result<()> {
 impl Driver for IosDriver {
     fn id(&self) -> &DeviceId {
         &self.id
+    }
+
+    fn in_use_folder(&self) -> Option<std::path::PathBuf> {
+        Some(in_use::folder())
     }
 
     fn platform(&self) -> Platform {
@@ -611,6 +641,31 @@ impl Driver for IosDriver {
         Ok(Frame { bytes, format: FrameFormat::Jpeg })
     }
 
+    fn pictures_apart(&self) -> bool {
+        // The helper of a real device takes them on a thread of its own.
+        self.device().is_some()
+    }
+
+    async fn picture(&self) -> Result<Frame> {
+        // The stream has the screen as it is; on a still screen no newer frame would come.
+        if self.device().is_none()
+            && !self.on_side.load(Ordering::Relaxed)
+            && let Some(frame) = self.latest_frame().await
+        {
+            return Ok(frame);
+        }
+        self.preview_frame().await
+    }
+
+    async fn app_version(&self, app: &str) -> Result<Option<String>> {
+        check_bundle(app)?;
+        if self.device().is_some() {
+            return devicectl::app_version(self.udid(), app).await.map_err(|e| self.map("app version", e));
+        }
+        let dir = self.simctl("app version", &["get_app_container", self.udid(), app], SHORT).await?;
+        Ok(simctl::bundle_version(std::path::Path::new(dir.trim())).await)
+    }
+
     async fn launch_app(&self, app: &str, options: &LaunchOptions) -> Result<()> {
         check_bundle(app)?;
         if self.device().is_some() {
@@ -623,13 +678,12 @@ impl Driver for IosDriver {
         if options.clear_state {
             self.clear_data(app).await?;
         }
-        let verb = match options.permissions {
-            PermissionMode::Keep => None,
-            PermissionMode::Grant => Some("grant"),
-            PermissionMode::Deny => Some("revoke"),
-        };
-        if let Some(verb) = verb {
-            self.simctl("permissions", &["privacy", self.udid(), verb, "all", app], SHORT).await?;
+        if let Some(verb) = privacy_verb(options.permissions, options.clear_state) {
+            let done = self.simctl("permissions", &["privacy", self.udid(), verb, "all", app], SHORT).await;
+            // The reset comes with `clear: true` and nobody asked for it by name.
+            if options.permissions != PermissionMode::Keep {
+                done?;
+            }
         }
         let mut args: Vec<String> = vec!["launch".into()];
         if options.stop_first {
@@ -780,28 +834,35 @@ impl Driver for IosDriver {
         }
         let list = self.simctl("performance", &["spawn", self.udid(), "launchctl", "list"], SHORT).await?;
         let Some(pid) = perf::app_pid(&list, app) else {
-            return Err(
-                self.cmd_err("performance", format!("{app} is not running. Start it (a `launch` step) to measure it"))
-            );
+            self.net.lock().await.take();
+            return Err(DriverError::AppNotRunning { device: self.id.clone(), app: app.into(), net: None });
         };
         let p = pid.to_string();
         let ps_args = ["-o", "time=", "-p", &p];
         let fp_args = ["-p", &p];
-        let net_args = ["-p", &p, "-L", "1", "-x", "-n", "-J", "interface,bytes_in,bytes_out"];
-        let (ps, fp, net) = tokio::join!(
-            simctl::tool_output("ps", &ps_args, SHORT),
+        let ((ps, ps_at), fp, net) = tokio::join!(
+            async { (simctl::tool_output("ps", &ps_args, SHORT).await, self.began.elapsed()) },
             simctl::tool_output("footprint", &fp_args, SHORT),
-            simctl::tool_output("nettop", &net_args, SHORT),
+            self.net_use(pid),
         );
         let mut stats = orbit_driver::AppStats {
-            cpu_time: ps.ok().and_then(|t| perf::cpu_time(&t)).unwrap_or_default(),
-            memory: fp.ok().and_then(|t| perf::footprint(&t)).unwrap_or(0),
+            cpu_time: ps.ok().and_then(|t| perf::cpu_time(&t)).map(|t| [(pid, t)].into()),
+            cpu_at: Some(ps_at),
+            net_process: Some(pid),
+            memory: fp.ok().and_then(|t| perf::footprint(&t)),
             ..Default::default()
         };
-        match net.ok().and_then(|t| perf::net_bytes(&t, pid)) {
-            Some((rx, tx)) => {
+        if stats.memory.is_none() {
+            stats.missing.push("memory: the Mac gave no number for the app".into());
+        }
+        if stats.cpu_time.is_none() {
+            stats.missing.push("CPU: the Mac gave no number for the app".into());
+        }
+        match net {
+            Some(((rx, tx), servers)) => {
                 stats.rx = Some(rx);
                 stats.tx = Some(tx);
+                stats.servers = Some(servers);
             }
             None => stats.missing.push("network: nettop gave no numbers for the app".into()),
         }
@@ -809,9 +870,32 @@ impl Driver for IosDriver {
         Ok(stats)
     }
 
+    async fn app_log(&self, app: &str) -> Result<Box<dyn orbit_driver::AppLog>> {
+        check_bundle(app)?;
+        if self.device().is_some() {
+            return Err(DriverError::Unsupported {
+                op: "app log".into(),
+                detail: "a real iPhone or iPad does not give it to Orbit yet; use a simulator or an Android device"
+                    .into(),
+            });
+        }
+        let opened = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let dir = self.simctl("app log", &["get_app_container", self.udid(), app], SHORT).await;
+        let Ok(dir) = dir else {
+            return Err(DriverError::AppNotInstalled { device: self.id.clone(), app: app.into() });
+        };
+        let dir = dir.trim();
+        let mut log = app_log::IosLog::start(&app_log::stream(self.udid(), app, dir), app, dir, opened)
+            .map_err(|e| self.cmd_err("app log", e.to_string()))?;
+        // Lines written before it reads are lost, so it is given a moment.
+        log.ready(Duration::from_secs(5)).await;
+        Ok(Box::new(log))
+    }
+
     async fn close(&self) -> Result<()> {
         let _ = self.set_location(None).await;
         self.frames.lock().await.stream = None;
+        self.net.lock().await.take();
         film::rescue(self).await;
         if let Some(r) = self.runner.take().await {
             r.stop().await;
@@ -821,6 +905,19 @@ impl Driver for IosDriver {
 }
 
 impl IosDriver {
+    /// Network bytes of a simulator app's process since it began, and whom it was connected to
+    /// since this was last asked.
+    async fn net_use(&self, pid: u32) -> Option<((u64, u64), BTreeSet<SocketAddr>)> {
+        let mut watch = self.net.lock().await;
+        if watch.as_ref().is_none_or(|w| w.pid != pid || w.ended()) {
+            // The one of the process before ends here.
+            *watch = perf::NetWatch::start("script", &perf::nettop_args(pid), pid).ok();
+        }
+        let watch = watch.as_mut()?;
+        let bytes = watch.bytes(Duration::from_secs(2)).await?;
+        Some((bytes, watch.servers()))
+    }
+
     /// Read the screen once.
     async fn read_tree(&self) -> Result<Hierarchy> {
         // The app may have sent the person elsewhere (its SETTINGS button opens iOS Settings,
@@ -875,6 +972,19 @@ impl IosDriver {
         ))
     }
 
+    /// The newest frame of the running stream, also one that was seen before. Starts the stream
+    /// when there is none.
+    async fn latest_frame(&self) -> Option<Frame> {
+        let latest = {
+            let st = self.frames.lock().await;
+            st.stream.as_ref().map(|s| s.latest.borrow().clone())
+        };
+        match latest {
+            Some(simframes::Latest::Frame(p, _)) => Some(plain(&p)),
+            _ => self.fast_frame().await,
+        }
+    }
+
     /// The next simulator frame from the framebuffer stream: waits up to a second for the
     /// picture to change, then returns the current one. None when the stream cannot run (the
     /// caller then asks the helper; the stream is tried again later).
@@ -926,8 +1036,7 @@ impl IosDriver {
             simframes::Latest::Frame(p, n) => {
                 let mut st = self.frames.lock().await;
                 st.served = st.served.max(n);
-                let format = FrameFormat::Bgra { width: p.width, height: p.height };
-                Some(Frame { bytes: p.pixels.clone(), format })
+                Some(plain(&p))
             }
             _ => None,
         }
@@ -1022,6 +1131,27 @@ mod tests {
         for p in ALERT_HOSTS {
             assert!(runner::SWIFT.contains(p), "the helper does not look for alerts in {p}");
         }
+    }
+
+    /// On the main thread a live picture waited for every step, and a step for every picture.
+    #[test]
+    fn live_pictures_do_not_wait_for_steps() {
+        let swift = runner::SWIFT;
+        let enqueue = swift.split("private func enqueue(").nth(1).and_then(|s| s.split("private func later(").next());
+        let enqueue = enqueue.expect("the helper takes requests");
+        let own_queue = enqueue.find("pictures.async").expect("pictures have a queue of their own");
+        assert!(enqueue.find("guard path == \"/frame\" else { return later(").is_some_and(|i| i < own_queue));
+        // A device that does not give pictures this way still gets XCTest's own.
+        assert!(enqueue[own_queue..].contains("else { later(path, q, reply) }"));
+        assert!(swift.contains("case \"/frame\":"));
+    }
+
+    #[test]
+    fn a_cleared_app_asks_for_permissions_again() {
+        use PermissionMode::{Deny, Grant, Keep};
+        assert_eq!(privacy_verb(Keep, true), Some("reset"));
+        assert_eq!(privacy_verb(Keep, false), None);
+        assert_eq!((privacy_verb(Grant, true), privacy_verb(Deny, true)), (Some("grant"), Some("revoke")));
     }
 
     #[test]

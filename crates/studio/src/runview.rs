@@ -40,10 +40,18 @@ pub struct RunView {
     pub log: Vec<String>,
 }
 
+/// A step of `teardown`. It runs whatever happened, so its failure explains nothing when another
+/// step failed too.
+pub(crate) fn cleans_up(path: &str) -> bool {
+    path.starts_with("teardown.")
+}
+
 impl JobView {
     /// The step that made this run fail.
     pub fn failed_step(&self) -> Option<&StepView> {
-        self.steps.iter().rev().find(|s| matches!(s.status, Some(StepStatus::Failed | StepStatus::Error)))
+        let failed =
+            || self.steps.iter().rev().filter(|s| matches!(s.status, Some(StepStatus::Failed | StepStatus::Error)));
+        failed().find(|s| !cleans_up(&s.path)).or(failed().next())
     }
 
     /// Why it failed, with the device's name in place of its id.
@@ -95,7 +103,7 @@ impl RunView {
             RunEvent::RunStarted { jobs, .. } => {
                 *self = RunView { total_jobs: *jobs, ..RunView::default() };
             }
-            RunEvent::JobStarted { job, device, flow, row, attempt } => self.jobs.push(JobView {
+            RunEvent::JobStarted { job, device, flow, row, attempt, .. } => self.jobs.push(JobView {
                 job: *job,
                 device: device.clone(),
                 flow: flow.clone(),
@@ -154,6 +162,15 @@ impl RunView {
             }
             // Drawn over the live screen (`crate::pointer`), not kept.
             RunEvent::Touch { .. } => {}
+            // For the record of the run.
+            RunEvent::Device { .. }
+            | RunEvent::Screen { .. }
+            | RunEvent::NotMeasured { .. }
+            | RunEvent::ApiCall { .. }
+            | RunEvent::AppStarted { .. }
+            | RunEvent::AppLog { .. } => {}
+            RunEvent::AppEnded { device, how, crash: true, .. } => self.log.push(format!("[{device}] {how}")),
+            RunEvent::AppEnded { .. } => {}
             // Shown by the Performance panel, which keeps its own samples.
             RunEvent::PerfSample { .. } => {}
             RunEvent::RunFinished { .. } => self.finished = true,
@@ -205,7 +222,15 @@ mod tests {
         let why = "hierarchy failed on 5395F3F5: no window";
         for e in [
             RunEvent::RunStarted { jobs: 1, devices: 1 },
-            RunEvent::JobStarted { job: 1, device: d.clone(), flow: "Shop App".into(), row: None, attempt: 1 },
+            RunEvent::JobStarted {
+                job: 1,
+                device: d.clone(),
+                flow: "Shop App".into(),
+                row: None,
+                attempt: 1,
+                app: None,
+                app_version: None,
+            },
             step("1", "launch"),
             done("1", StepStatus::Passed, None),
             step("2", "tap \"Username\""),
@@ -227,6 +252,10 @@ mod tests {
             "Shop App on iPad mini: error in 3.0 s\n  ✓ 1 launch (1.5 s)\n  ✕ 2 tap \"Username\" (1.5 s)\n      \
              hierarchy failed on iPad mini: no window\n"
         );
+        // Cleaning up failed too: that is not why.
+        v.apply(&step("teardown.1", "tap \"Log out\""));
+        v.apply(&done("teardown.1", StepStatus::Failed, None));
+        assert_eq!(v.jobs[0].failed_step().map(|s| s.path.as_str()), Some("2"));
     }
 
     #[test]
@@ -235,7 +264,15 @@ mod tests {
         let mut v = RunView::default();
         let evs = [
             RunEvent::RunStarted { jobs: 1, devices: 1 },
-            RunEvent::JobStarted { job: 1, device: d.clone(), flow: "Login".into(), row: None, attempt: 1 },
+            RunEvent::JobStarted {
+                job: 1,
+                device: d.clone(),
+                flow: "Login".into(),
+                row: None,
+                attempt: 1,
+                app: None,
+                app_version: None,
+            },
             RunEvent::StepStarted { job: 1, device: d.clone(), path: "1".into(), label: "launch".into() },
         ];
         for e in &evs {

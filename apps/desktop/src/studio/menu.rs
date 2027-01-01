@@ -18,6 +18,9 @@ pub enum Menu {
     /// Next to Run Test.
     Run,
     Project,
+    /// The tests of the shown run, and the attempts of the shown test.
+    RunTests,
+    Attempts,
     /// The camera button next to the device.
     Shot,
     /// The device actions button: links, location, appearance, apps.
@@ -36,6 +39,8 @@ pub enum Action {
     SelectDevice(usize),
     RescanDevices,
     ShowDevices,
+    PickTest(usize),
+    PickAttempt(usize),
     OpenProject(PathBuf),
     ChooseProject,
     OpenFile(PathBuf),
@@ -51,6 +56,7 @@ pub enum Action {
     CollapseAll,
     RunAll,
     RunFrom(usize),
+    RunSelected,
     Open,
     Save,
     /// Show taps and scrolls while the open flow runs, or not.
@@ -159,7 +165,7 @@ impl Studio {
                 }
                 rows.push(Row::Separator);
                 rows.push(item("Rescan devices", Action::RescanDevices));
-                rows.push(item("Device Manager…", Action::ShowDevices));
+                rows.push(item("Start or choose devices…", Action::ShowDevices));
                 rows
             }
             Menu::Run => {
@@ -177,6 +183,11 @@ impl Studio {
                 let can_run = idle && steps > 0 && ready > 0;
                 let mut rows =
                     vec![row(format!("Run on all {ready} devices"), "", false, can_run && ready > 1, Action::RunAll)];
+                if self.named_devices().is_some() {
+                    let here = self.device().is_some_and(|d| d.info.status.is_online());
+                    let enabled = can_run && here;
+                    rows.push(row("Run only on the selected device".into(), "", false, enabled, Action::RunSelected));
+                }
                 if let Some(i) = self.selected_step.filter(|i| *i < steps) {
                     rows.push(row(format!("Run from step {}", i + 1), "⇧⌘R", false, can_run, Action::RunFrom(i)));
                 }
@@ -190,6 +201,25 @@ impl Studio {
                     row("Save".into(), "⌘S", false, true, Action::Save),
                 ]);
                 rows
+            }
+            Menu::RunTests | Menu::Attempts => {
+                let Some(o) = &self.results.open else { return Vec::new() };
+                let row = |label: String, check: bool, action: Action| Row::Item {
+                    label,
+                    hint: String::new(),
+                    icon: None,
+                    check,
+                    danger: false,
+                    enabled: true,
+                    action,
+                };
+                if *menu == Menu::RunTests {
+                    let tests = o.tests.iter().enumerate();
+                    tests.map(|(i, t)| row(t.name(), i == o.test(), Action::PickTest(i))).collect()
+                } else {
+                    let (shown, all) = o.attempts();
+                    (1..=all).map(|n| row(format!("Attempt {n}"), n == shown, Action::PickAttempt(n))).collect()
+                }
             }
             Menu::Shot => {
                 use orbit_studio::shot::Extent;
@@ -442,6 +472,8 @@ impl Studio {
             Action::Screenshot(extent) => self.take_screenshot(extent, cx),
             Action::Control(c) => self.device_control(c, window, cx),
             Action::RescanDevices => self.rescan(cx),
+            Action::PickTest(i) => self.on_open(cx, |o| o.pick_test(i)),
+            Action::PickAttempt(n) => self.on_open(cx, |o| o.pick_attempt(n)),
             Action::ShowDevices => self.go(Page::Devices, cx),
             Action::OpenProject(dir) => self.open_project(dir, cx),
             Action::ChooseProject => self.choose_project(cx),
@@ -509,6 +541,7 @@ impl Studio {
             }
             Action::RunAll => self.run_flow(true, cx),
             Action::RunFrom(i) => self.run_from(i, cx),
+            Action::RunSelected => self.run_selected(cx),
             Action::Open => self.open(cx),
             Action::Save => self.save(cx),
             Action::Touches(on) => {

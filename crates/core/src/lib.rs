@@ -9,15 +9,18 @@ pub mod duration;
 pub mod element;
 pub mod event;
 pub mod geometry;
+pub mod secrets;
 pub mod selector;
+pub mod time;
 pub mod uix;
 
 pub use device::{DeviceId, DeviceInfo, DeviceStatus, Platform};
 pub use duration::{DurationParseError, format_duration, parse_duration};
 pub use element::{Element, Hierarchy};
-pub use event::{FlowStatus, RunEvent, StepStatus, TouchKind};
+pub use event::{FlowStatus, MOST_CALLS, Moment, RunEvent, StepStatus, TouchKind};
 pub use geometry::{Bounds, PercentPoint, Point, Size};
 pub use selector::{Relation, Selector, TextMatch};
+pub use time::rfc3339;
 
 /// `s` in double quotes for messages and labels. Unlike `{:?}` it keeps every printable
 /// character as it is (accents, Bengali vowel signs, emoji); it escapes only `"`, `\\` and

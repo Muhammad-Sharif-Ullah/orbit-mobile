@@ -87,7 +87,7 @@ impl Studio {
                 }
             }
         }
-        card(format!("{name} · {}", setup::status_label(&d.info))).child(rows)
+        self.card(format!("{name} · {}", setup::status_label(&d.info))).child(rows)
     }
 
     fn setup_step(&self, step: &SetupStep, id: DeviceId, cx: &mut Context<Self>) -> impl IntoElement {
@@ -191,6 +191,25 @@ impl Studio {
         .detach();
     }
 
+    /// A titled card in the place of the phone.
+    fn card(&self, title: String) -> gpui::Div {
+        let room = self.around_card();
+        div()
+            .relative()
+            .w_full()
+            .max_w(px(520.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p(px(room.max(14.)))
+            .rounded_xl()
+            .bg(c(CARD))
+            .border_1()
+            .border_color(c(LINE))
+            .child(self.mark("screen-says".into()))
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
+    }
+
     /// Steps that fix a device that is set up but cannot be read.
     pub(super) fn setup_card(&self, guide: SetupGuide, cx: &mut Context<Self>) -> impl IntoElement {
         let mut steps = div().flex().flex_col().gap_2();
@@ -212,7 +231,7 @@ impl Studio {
                             .text_color(c(MUTED))
                             .child(format!("{}", i + 1)),
                     )
-                    .child(div().flex_1().text_sm().child(step.clone())),
+                    .child(div().flex_1().min_w_0().text_sm().child(step.clone())),
             );
         }
         let retry = div().flex().child(button(
@@ -226,7 +245,7 @@ impl Studio {
                 cx.notify();
             }),
         ));
-        card(guide.title).child(steps).child(retry).child(div().text_xs().text_color(c(FAINT)).child(guide.detail))
+        self.card(guide.title).child(steps).child(retry).child(div().text_xs().text_color(c(FAINT)).child(guide.detail))
     }
 }
 
@@ -237,20 +256,4 @@ pub(super) fn status_color(info: &orbit_core::DeviceInfo) -> Role {
         orbit_core::DeviceStatus::Offline => FAINT,
         _ => WARN,
     }
-}
-
-/// A titled card in the place of the phone.
-fn card(title: String) -> gpui::Div {
-    div()
-        .w_full()
-        .max_w(px(520.))
-        .flex()
-        .flex_col()
-        .gap_4()
-        .p_6()
-        .rounded_xl()
-        .bg(c(CARD))
-        .border_1()
-        .border_color(c(LINE))
-        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
 }

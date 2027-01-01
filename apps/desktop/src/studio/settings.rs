@@ -23,6 +23,7 @@ use crate::theme::{
 pub enum Section {
     Appearance,
     Editor,
+    Runs,
     Keyboard,
     CommandLine,
     About,
@@ -416,6 +417,31 @@ impl Studio {
         ]
     }
 
+    fn run_settings(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let on = self.saves_logs();
+        let id = "save-logs";
+        let control = toggle(
+            id,
+            on,
+            self.settings.flipped == id,
+            cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.settings.flipped = id;
+                s.set_save_logs(!on, cx);
+            }),
+        );
+        let help = if on {
+            "Every run of this project stays in orbit-artifacts/runs until you delete it."
+        } else {
+            "Only the last run of this project is there; the next one replaces it."
+        };
+        let row = setting_row(Icon::Pulse, "Save logs of each run", help, control);
+        let pictures = div().px_4().text_sm().text_color(c(MUTED)).child(
+            "A saved run has pictures of the screen: whatever the app showed during the test is on them. Passwords \
+             are taken out of the text, not out of the pictures.",
+        );
+        vec![row.into_any_element(), pictures.into_any_element()]
+    }
+
     fn keyboard() -> Vec<AnyElement> {
         let mac = cfg!(target_os = "macos");
         let keys = |m: &str, other: &str| if mac { m.to_string() } else { other.to_string() };
@@ -451,7 +477,7 @@ impl Studio {
                             .flex()
                             .h(px(26.))
                             .items_center()
-                            .child(div().flex_1().child(what))
+                            .child(div().flex_1().min_w_0().truncate().child(what))
                             .child(div().text_color(c(MUTED)).child(keys)),
                     );
                 }
@@ -698,6 +724,7 @@ impl Studio {
         for (s, glyph, id, label) in [
             (Section::Appearance, Icon::Theme, "set-appearance", "Appearance"),
             (Section::Editor, Icon::Code, "set-editor", "Editor"),
+            (Section::Runs, Icon::Pulse, "set-runs", "Runs"),
             (Section::Keyboard, Icon::Keyboard, "set-keyboard", "Keyboard shortcuts"),
             (Section::CommandLine, Icon::Code, "set-cli", "Command line"),
             (Section::About, Icon::Info, "set-about", "About"),
@@ -710,6 +737,7 @@ impl Studio {
         let (title, rows) = match here {
             Section::Appearance => ("Appearance", self.appearance(cx)),
             Section::Editor => ("Editor", self.editor_settings(cx)),
+            Section::Runs => ("Runs", self.run_settings(cx)),
             Section::Keyboard => ("Keyboard shortcuts", Self::keyboard()),
             Section::CommandLine => ("Command line", self.command_line(cx)),
             Section::About => ("About", self.about_page(window, cx)),

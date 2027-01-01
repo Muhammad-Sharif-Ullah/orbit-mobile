@@ -4,7 +4,7 @@
 the same YAML file that `orbit run` executes; there is no separate project format.
 
 ```sh
-cargo run --release -p orbit-desktop -- flows/login.yaml          # Android devices and booted iOS simulators
+cargo run --release -p orbit-desktop -- flows/login.yaml          # Android devices and iOS simulators
 cargo run --release -p orbit-desktop -- --device <UDID> --no-android   # only this device
 cargo run --release -p orbit-desktop -- --mock examples/mock/login-app/app.yaml --no-android
 ```
@@ -19,7 +19,7 @@ it has been used by hand on macOS only.
 │ ⌂ Overview     ╭──────────────────────────────╮  [Interact│Inspect│Record]  ● 30 fps  ▯▯▯ ⧉    │
 │ ▤ Tests        │ login.yaml ×   search.yaml × │  ╭────────────────────╮  ‹                      │
 │ ▣ Devices   2  │  4 ✓ - launch         4.1 s  │  │                    │  ⌂                      │
-│                │  5 ✓ - tap: Username  1.6 s  │  │       device       │  ⏎                      │
+│ ∿ Analytics 5  │  5 ✓ - tap: Username  1.6 s  │  │       device       │  ⏎                      │
 │ ▾ ▰ my-app  ▾  │  6 ▸ - type: demo     0.4 s  │  │                    │  ⌨                      │
 │   ▾ auth       ╰──────────────────────────────╯  │                    │  ⟳                      │
 │     login.yaml ╭──────────────────────────────╮  │                    │                         │
@@ -37,11 +37,11 @@ Every gap between panels can be dragged; the sizes are kept for
 the next start, and so is what is folded.
 
 - **Sidebar:** Overview (start actions, recent projects, recent runs, the tools on this computer),
-  Tests (the view above), Devices (every device with its state, Use, Inspect and a button that copies its ID), then the
+  Tests (the view above), [Devices](#devices), [Analytics](#analytics-7), then the
   project's files, and Settings at the bottom. It is the same on every page.
 - **Top bar:** the project and file, a search box that filters the explorer (Enter opens the
-  first match), the panel buttons, the device dropdown and Run Test (⌘R). The arrow next to it
-  holds Run on all devices, Run from a step, Show taps and scrolls, Open and Save.
+  first match), the panel buttons, the device dropdown (its last item opens Devices) and Run Test (⌘R). The arrow next to it
+  holds Run on all devices, Run only on the selected device, Run from a step, Show taps and scrolls, Open and Save.
 - **Project files:** point at the project's name for New flow, New folder, Collapse all and
   Reload. The project folder as a tree of the folders that hold flows; click a
   folder to fold it. A project opens with its folders folded, except those around the open flow. Right-click a flow for Run Test, Open, New Flow, Duplicate, Rename,
@@ -56,7 +56,9 @@ the next start, and so is what is folded.
   saved a moment after you stop typing. The gutter shows each step's last result; the step
   under the cursor is the one ▶ Run Step, Run from here, ↑, ↓ and ✕ act on.
 - **Step times:** each step's line ends with the time it took; the running one is highlighted and
-  counts up, and steps of five seconds or more are amber.
+  counts up, and steps of five seconds or more are amber. After a run on two or more devices each
+  device has its own column of times beside the code; a line that failed anywhere is marked. The
+  table under it has a row for each device, and "Open in Analytics" shows the whole run.
 - **Run from here** (⇧⌘R): when a step failed, the cursor goes to it. Fix it and go on from there,
   on the screen as it is: the app is not started again. Earlier `set` steps run again, since
   later steps may need their variables; `setup` and everything else before the step does not.
@@ -75,7 +77,8 @@ the next start, and so is what is folded.
   `screenshots` folder and copied). Turning is not recorded: flows have no step for it.
   **Record a video** films the device until you press it again; each video is its own file in the
   project's `recordings` folder. While recording a flow it also adds `start_video` and
-  `stop_video`. **Record video** in the menu next to Run Test films every run, one file per flow.
+  `stop_video`. **Record video** in the menu next to Run Test films every run, one file per flow:
+  in the folder of the saved run, or in `recordings` when runs are not saved.
   Save a video before you quit Orbit, or it is lost. In **Interact**, clicks, long
   presses, drags, scrolls, your keyboard (⌘V pastes) and the buttons beside the picture use the
   device, and nothing is added to the flow; in Inspect those buttons are not recorded either.
@@ -91,6 +94,8 @@ the next start, and so is what is folded.
   (connecting, looking for devices, a setup step Orbit works on, steps running).
 - **Own window** (⧉): the device moves to a window of its own. The pin keeps it above the main
   window; closing it, or Bring it back, returns the device to the main window.
+- **Open files** come back: each project reopens the files that were open last time. A project never
+  opened before shows the flow nearest its top folder; a new flow is empty only when there is none.
 - **Side by side** (▯▯▯): every ready device with its picture, step and result. Choose the flows,
   and whether each runs on every device or they are split between the devices. Run on all devices
   opens this view.
@@ -131,18 +136,71 @@ the next start, and so is what is folded.
 - **Performance** (the pulse button beside the picture): CPU, memory, data and frames of the app
   in front, read once a second, with a line for the last two minutes. Memory turns orange when
   it keeps growing. While it is open, Run Test measures too, and the findings (possible leaks
-  in loops, slowest steps, steps that used the most memory or data, janky steps) show under the
-  charts and in Output. A measure the device cannot give shows "—" with the reason: frames on a
+  in loops, slowest steps, steps that used the most memory or data, steps with slow frames) show under the
+  charts and in Output. Every number is the tested app's own, all its processes together, never
+  the whole phone's or Orbit's. CPU is a share of one core, so an app that keeps two cores busy
+  shows 200 %. A measure the device cannot give shows "—" with the reason: frames on a
   simulator, for example.
 - **Bottom panel:** Output, Test Steps, Results; click a line to
   pick it (shift-click or drag for more, ⌘A for all) and copy it with ⌘C or the button that shows
   on it; the copy button in the corner copies the whole tab; click the active tab (or ▾) to fold it.
 - A real device that is not ready shows its setup checklist in place of the screen: what is done,
   the step to do now with its buttons, and what comes after (see docs/IOS.md).
+- A device that was disconnected or turned off says "This device is not connected" and what to do,
+  in place of its last picture; its buttons are off until it is back.
 - Recording into a flow under `examples/` goes to a copy next to it; the example stays as it is.
 
 In a narrow window the sidebar folds by itself and comes back with the room; ⌘B still opens it.
-The device table then shows what has no column under the device's name.
+The Inspector does the same when it no longer fits beside the code and the device. Opened anyway, it
+takes the place of the code until it is closed.
+Nothing is cut off down to the smallest window (760 × 480): long texts wrap, less important words
+become icons with a tooltip, and what does not fit scrolls. The bottom panel gives way in a short
+window, so that some lines of the test stay in sight; it gets its height back with the room. `--selftest` checks this on the Tests
+page and the side-by-side view.
+
+### Devices
+
+Every phone, simulator and emulator on this computer, also those that are off.
+
+- **Start without window** or **Start with window** starts one; Cancel stops the start. A start gets
+  3 minutes. Android Studio, the Simulator app and Device Hub are not needed.
+- **Show window** opens a simulator's window. An emulator without a window has to restart to get
+  one, so Orbit asks first, and offers it only for an emulator that Orbit started.
+- **Turn off** asks first for a device that Orbit did not start. Quitting Orbit leaves devices on.
+- **Use**, **Inspect** and the copy button (the device's ID) work on a device that is on.
+- **The ticks** choose the devices of the next run, and are remembered for each project. Below the
+  list: the same test on every device or the tests split between them, together or one by one, with
+  or without a window for those that Orbit has to start, and whether Orbit turns those off again.
+- **The same run by code** writes the choice as `run_on` for the test file, as an `orbit run`
+  command, or as a file for `--devices`.
+
+Run then says "Run on 2", and beside it who chose: "as ticked in Devices" or "as the test says".
+A test with its own `run_on` ([FLOW_FORMAT.md](FLOW_FORMAT.md#the-devices-a-test-runs-on)) uses that,
+whatever is ticked. Run only on the selected device, in the menu next to Run, ignores both.
+
+### Analytics (⌘7)
+
+The saved runs of the project, in the sidebar, and the open one beside them: its result, each
+device's time, CPU and memory peak, slow frames and data, and what stands out. The tabs:
+
+- **Timeline:** steps, frame times, CPU, memory and data on one time axis. Click a moment to see
+  its readings ("–" while the app was not running) and the screen at that time, with a ring where
+  Orbit touched it, and the elements of that screen.
+- **Compare** (two or more devices): the time of each step on each device.
+- **Steps**, and **Readings**, with the reason for what could not be measured.
+- **Logs:** the app's own log and Orbit's lines, both or one of them, or only the problems.
+- **Network:** data over time, the servers the app was connected to, and its API calls when
+  [the app tells of them](NETWORK_LINES.md).
+
+A crash, an app that stopped answering and a failed API call stand on the timeline and first in
+what stands out. The app's log, servers and crashes are read on Android and on iOS simulators, not
+on a real iPhone or iPad, and only for the app that the test is about.
+
+The target (30, 60, 90 or 120 FPS, or the screen's own rate) decides which frames are slow. A run
+without frame times, such as one on an iOS simulator, has no target to choose.
+**Export** writes a `.zip`. **Keep** keeps a run that the next one would replace. **Delete** can be
+undone for 10 seconds; then the run goes to the Trash. A run that was cut says "The run
+did not finish" and shows what was recorded until then.
 
 ### Settings (⌘, or Ctrl+,)
 
@@ -156,6 +214,11 @@ Changes apply at once, and are kept in `desktop-look` in Orbit's settings folder
 - **Editor:** theme (Match Orbit, Orbit Dark and Light, One Dark, Dracula, Solarized Dark and Light,
   High Contrast), solid background, font size 11 to 20. A theme that is dark in a light window, or
   the other way round, lets almost nothing through, so that its text stays readable.
+- **Runs:** "Save logs of each run", for this project, on at first. Each run is a folder in
+  `orbit-artifacts/runs` with its events, readings, pictures and reports (what is in it: `docs/CI.md`,
+  Saved runs). Off: only the last run is there, and the next one replaces it. Single steps are not
+  saved. The choice is kept in `runs-not-saved` in Orbit's settings folder. A saved run has pictures of
+  the screen: passwords are taken out of the text, not out of the pictures.
 - **Linux:** Orbit asks the desktop what it can do. With blur: all three. With transparency only:
   Translucent (a stronger tint, no blur) and Solid. Otherwise Solid.
 
@@ -217,6 +280,10 @@ the phone (an early self-test run recorded a stray tap this way before the fix).
 assert in iOS Settings, then replays the file. 9 of 10 runs passed (launch 5–9 s including the
 helper start, tap 2.3–3.2 s, replay 8–10 s); one replay tap errored after 1.1 s and did not
 come back in 9 more runs. `--no-ios` hides simulators.
+
+`orbit-desktop --selftest-power --device <UDID>` starts a simulator that is off from the Devices
+page, uses it, turns it off and checks that it stays off. Passed on an iPad (A16) (2026-12-31); it
+was ready after 65 s on a Mac that was short of memory.
 
 ## Limits
 

@@ -26,7 +26,7 @@ pub enum InspectorTab {
     Missing,
 }
 
-const ROW_H: f32 = 22.;
+pub const ROW_H: f32 = 22.;
 
 pub fn findable_color(f: Findable) -> Role {
     match f {
@@ -192,6 +192,9 @@ impl Studio {
         };
         let switches = div()
             .flex()
+            .flex_none()
+            .relative()
+            .child(self.part_of("tree", "switches"))
             .gap_1()
             .child(
                 toggle("tree-outline", "Outline every element on the picture", Icon::Inspect, self.outline_all)
@@ -222,22 +225,24 @@ impl Studio {
                     cx.notify();
                 },
             )));
-        let mut tools = div().flex().flex_col().gap_2().px_2().pt_2().pb_1().flex_none().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(tabs)
-                .child(div().flex_1())
-                .child(self.tree_age(cx))
-                .child(switches),
-        );
+        let tools = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .flex_none()
+            .child(div().flex().items_center().gap_2().child(tabs).child(div().flex_1()).child(self.tree_age(cx)));
+        let mut second = div().flex().items_center().gap_1().relative().child(self.room("tree"));
         if self.inspector_tab == InspectorTab::Tree {
             let focused = self.tree_filter_focus.is_focused(window);
             let empty = self.screen_tree.filter.is_empty();
-            tools = tools.child(
+            second = second.child(
                 div()
                     .id("tree-filter")
+                    .flex_1()
+                    .min_w_0()
                     .track_focus(&self.tree_filter_focus)
                     .on_key_down(cx.listener(Self::on_filter_key))
                     .on_click(cx.listener(|s, _: &ClickEvent, window, cx| {
@@ -256,7 +261,7 @@ impl Studio {
                     .text_xs()
                     .cursor_text()
                     .child(icon(Icon::Search, 12.).text_color(c(FAINT)))
-                    .child(div().flex_1().truncate().text_color(c(if empty { FAINT } else { TEXT })).child(
+                    .child(div().flex_1().min_w_0().truncate().text_color(c(if empty { FAINT } else { TEXT })).child(
                         if empty && !focused {
                             SharedString::from("Filter by ID, text, label or class")
                         } else {
@@ -278,8 +283,10 @@ impl Studio {
                         ))
                     }),
             );
+        } else {
+            second = second.child(div().flex_1());
         }
-        tools
+        tools.child(second.child(switches))
     }
 
     fn on_filter_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -399,7 +406,7 @@ impl Studio {
                 .py_1()
                 .text_xs()
                 .text_color(c(MUTED))
-                .child(div().flex_1().child(text))
+                .child(div().flex_1().min_w_0().child(text))
                 .when(retry, |d| {
                     d.child(
                         button_icon(

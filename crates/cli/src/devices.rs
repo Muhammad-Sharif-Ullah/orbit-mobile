@@ -12,7 +12,9 @@ use orbit_core::DeviceInfo;
 use orbit_driver::Driver;
 use orbit_ios::{IosDriver, IosHost, Target};
 use orbit_mock::MockDevice;
+use orbit_studio::power::{Machine, Power};
 
+use crate::power::off;
 use crate::ui::Ui;
 use crate::{EXIT_INFRA, EXIT_PASS};
 
@@ -34,21 +36,34 @@ pub fn find_simulator<'a>(targets: &'a [Target], wanted: &str) -> Option<&'a Tar
     orbit_ios::find_target(targets, wanted)
 }
 
-pub async fn devices(json: bool, health: bool, ui: Ui) -> anyhow::Result<u8> {
+pub async fn devices(json: bool, health: bool, all: bool, ui: Ui) -> anyhow::Result<u8> {
+    let host = Arc::new(IosHost::new());
+    let known = if all { Machine::new(Arc::clone(&host)).known().await.0 } else { Vec::new() };
     let sims = booted_simulators().await;
     let unready = crate::ios_setup::unready().await;
     let adb = Adb::discover();
     let list = match &adb {
         Ok(adb) => list_devices(adb).await.context("listing devices with adb")?,
-        Err(e) if sims.is_empty() && unready.is_empty() => {
+        Err(e) if sims.is_empty() && unready.is_empty() && known.is_empty() => {
             eprintln!("{} {e}", ui.red("error:"));
             return Ok(EXIT_INFRA);
         }
-        Err(_) => Vec::new(),
+        Err(e) => {
+            if all {
+                eprintln!("{} {e}", ui.yellow("warning:"));
+            }
+            Vec::new()
+        }
     };
-    let host = Arc::new(IosHost::new());
     let mut rows = Vec::new();
-    for info in list.iter().cloned().chain(sims.iter().map(Target::info)) {
+    // With --all every name is one that `-d` and `run_on` take, also for an emulator.
+    let as_named = |mut info: DeviceInfo| {
+        if let Some(k) = known.iter().find(|k| k.on.as_ref().is_some_and(|on| on.id == info.id)) {
+            info.name.clone_from(&k.name);
+        }
+        info
+    };
+    for info in list.iter().cloned().chain(sims.iter().map(Target::info)).map(as_named) {
         let h = if health && info.status.is_online() {
             let d: Arc<dyn Driver> = match (&adb, info.platform) {
                 (_, orbit_core::Platform::Ios) => match find_simulator(&sims, info.id.as_str()) {
@@ -93,9 +108,22 @@ pub async fn devices(json: bool, health: bool, ui: Ui) -> anyhow::Result<u8> {
             });
             println!("{v}");
         }
+        for k in off(&known) {
+            let v = serde_json::json!({
+                "id": k.id,
+                "platform": k.platform().label().to_lowercase(),
+                "status": "off",
+                "name": k.name,
+                "model": "",
+                "os_version": k.os,
+                "emulator": true,
+                "health": null,
+            });
+            println!("{v}");
+        }
         return Ok(EXIT_PASS);
     }
-    if rows.is_empty() {
+    if rows.is_empty() && off(&known).next().is_none() {
         eprintln!("{}", no_devices(std::env::consts::OS));
         return Ok(EXIT_INFRA);
     }
@@ -126,6 +154,10 @@ pub async fn devices(json: bool, health: bool, ui: Ui) -> anyhow::Result<u8> {
                 println!("    {} {w}", ui.yellow("warning:"));
             }
         }
+    }
+    for k in off(&known) {
+        let status = ui.dim("off");
+        println!("{:<24} {status:<8} {:<28} {} {:<6}", k.id, k.name, k.platform().label(), k.os);
     }
     Ok(EXIT_PASS)
 }

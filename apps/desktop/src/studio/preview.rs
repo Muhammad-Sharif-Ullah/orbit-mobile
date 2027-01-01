@@ -17,6 +17,7 @@ use crate::theme::{
     ACCENT, CARD, FAIL, FAINT, FIELD, LINE, MUTED, PASS, TEXT, WARN, alpha, c, fixed, fixed_alpha, icon_button, mono,
     tip,
 };
+use orbit_studio::live::{self, Tone};
 use orbit_studio::typed::typed_text;
 
 /// Panel width (pixels) from which the buttons show their labels next to the icons.
@@ -42,29 +43,60 @@ impl Studio {
             .when(self.perf_open, |d| d.child(self.perf_strip(width, cx)))
     }
 
+    /// What a click on the device does.
+    pub(super) fn mode_buttons(&self, labels: bool, cx: &mut Context<Self>) -> Div {
+        let mode = |m: Mode, glyph: Icon, label: &'static str, id: &'static str, what: &'static str| {
+            let active = self.mode == m;
+            let fg = if active { TEXT } else { MUTED };
+            let el = segment(id, active)
+                .child(icon(glyph, 12.).text_color(c(if active && m == Mode::Record { FAIL } else { fg })))
+                .when(labels, |d| d.child(label))
+                .tooltip(tip(what))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.set_mode(m, cx);
+                    // Beside several devices, the details have no other way to open.
+                    s.sizes.props_open |= s.side.open && m == Mode::Inspect;
+                }));
+            self.spot(id.into(), el)
+        };
+        segmented()
+            .child(mode(
+                Mode::Interact,
+                Icon::Hand,
+                "Interact",
+                "mode-interact",
+                "Interact: use the device; nothing is recorded",
+            ))
+            .child(mode(
+                Mode::Inspect,
+                Icon::Inspect,
+                "Inspect",
+                "mode-inspect",
+                "Inspect: click an element to see its details",
+            ))
+            .child(mode(
+                Mode::Record,
+                Icon::Record,
+                "Record",
+                "mode-record",
+                "Record: use the device; every action becomes a step",
+            ))
+    }
+
     fn preview_header(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         // Always shown, never squeezed: frames per second while live, else how old the
         // picture is.
         let fps = self.fps();
-        // A live stream sends a picture only when the screen changes: quiet means a still
-        // screen, not a pause. Without a stream, the age of the last read says it.
-        let (badge, color) = match (self.last_frame, self.snapshot_at.map(|t| t.elapsed().as_secs())) {
-            (Some(_), _) if fps > 0 => (format!("{fps} fps"), if fps >= 15 { PASS } else { WARN }),
-            (Some(_), _) => ("live".to_string(), PASS),
-            (None, None) => ("connecting".to_string(), FAINT),
-            (None, Some(s)) if s >= 3 => (format!("paused {s}s"), WARN),
-            (None, Some(_)) => (format!("{fps} fps"), if fps >= 15 { PASS } else { WARN }),
-        };
-        // Labels go when the panel is narrow, so the header still fits.
-        let labels = width >= LABELS_FROM;
-        let mode = |m: Mode, glyph: Icon, label: &'static str, id: &'static str, what: &'static str| {
-            let active = self.mode == m;
-            let fg = if active { TEXT } else { MUTED };
-            segment(id, active)
-                .child(icon(glyph, 12.).text_color(c(if active && m == Mode::Record { FAIL } else { fg })))
-                .when(labels, |d| d.child(label))
-                .tooltip(tip(what))
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.set_mode(m, cx)))
+        let (badge, tone) = live::badge(live::Seen {
+            gone: self.gone(),
+            fps,
+            picture: self.last_frame.is_some(),
+            age: self.snapshot_at.map(|t| t.elapsed().as_secs()),
+        });
+        let color = match tone {
+            Tone::Good => PASS,
+            Tone::Slow => WARN,
+            Tone::Waiting => FAINT,
         };
         let own = self.own_window.is_some();
         let title = self.device().map(|d| d.info.name.clone()).unwrap_or_else(|| "No device".into());
@@ -75,31 +107,21 @@ impl Studio {
             .h(px(super::layout::HEADER_H))
             .px_2()
             .flex_none()
+            .relative()
+            .child(self.room("preview"))
             .child(
-                segmented()
-                    .child(mode(
-                        Mode::Interact,
-                        Icon::Hand,
-                        "Interact",
-                        "mode-interact",
-                        "Interact: use the device; nothing is recorded",
-                    ))
-                    .child(mode(
-                        Mode::Inspect,
-                        Icon::Inspect,
-                        "Inspect",
-                        "mode-inspect",
-                        "Inspect: click an element to see its details",
-                    ))
-                    .child(mode(
-                        Mode::Record,
-                        Icon::Record,
-                        "Record",
-                        "mode-record",
-                        "Record: use the device; every action becomes a step",
-                    )),
+                // Labels go when the panel is narrow, so the header still fits.
+                self.mode_buttons(width >= LABELS_FROM, cx),
             )
-            .child(div().flex_1().min_w_0().text_xs().text_color(c(MUTED)).truncate().child(title))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(c(MUTED))
+                    .truncate()
+                    .when(width >= 340., |d| d.child(title)),
+            )
             .when(self.mode == Mode::Inspect, |d| {
                 d.child(
                     icon_button(
@@ -144,13 +166,17 @@ impl Studio {
                     true,
                     cx.listener(|s, _: &ClickEvent, _, cx| s.show_side_by_side(true, cx)),
                 ))
-                .child(icon_button(
-                    "own-window",
-                    "Show the device in its own window",
-                    Icon::PopOut,
-                    true,
-                    cx.listener(|s, _: &ClickEvent, _, cx| s.open_own_window(cx)),
-                ))
+                .child(
+                    icon_button(
+                        "own-window",
+                        "Show the device in its own window",
+                        Icon::PopOut,
+                        true,
+                        cx.listener(|s, _: &ClickEvent, _, cx| s.open_own_window(cx)),
+                    )
+                    .relative()
+                    .child(self.part_of("preview", "own-window")),
+                )
             })
             .when(own, |d| {
                 d.child(
@@ -168,8 +194,8 @@ impl Studio {
 
     /// The device's keys, in a column next to its picture. Typing straight on the phone (after
     /// clicking a field in Record) works too.
-    fn device_buttons(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.device().is_some();
+    pub(super) fn device_buttons(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.device().is_some() && !self.gone();
         let key = |id: &'static str, glyph: Icon, label: &'static str, k: Key| {
             icon_button(id, label, glyph, on, cx.listener(move |s, _: &ClickEvent, _, cx| s.add_key(k, cx)))
                 .size(px(34.))
@@ -330,7 +356,7 @@ impl Studio {
             }))
     }
 
-    fn type_field(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn type_field(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.text_focus.is_focused(window);
         let field = div()
             .id("type-field")
@@ -378,6 +404,18 @@ impl Studio {
         let Some(f) = p.frame(std::time::Instant::now()) else { return Vec::new() };
         window.request_animation_frame();
         pointer_marks(f, |x, y| (f32::from(origin.x) + x * scale, f32::from(origin.y) + y * scale))
+    }
+
+    /// The selected device was there and is no longer connected. A picture newer than that
+    /// answer means it is back.
+    pub(super) fn gone(&self) -> bool {
+        let error = self.snapshot.as_ref().and_then(|s| s.hierarchy.as_ref().err());
+        error.is_some_and(|e| orbit_studio::setup::gone(e)) && self.last_frame <= self.snapshot_at
+    }
+
+    /// The room around a card in the place of the picture: little when the view is narrow.
+    pub(super) fn around_card(&self) -> f32 {
+        if f32::from(self.screen_area.get().size.width) < 400. { 8. } else { 24. }
     }
 
     pub(super) fn screen(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -433,12 +471,13 @@ impl Studio {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .p_6()
+                    .p(px(self.around_card()))
                     .child(self.setup_checklist(cx)),
             );
         }
         let error = self.snapshot.as_ref().and_then(|s| s.hierarchy.as_ref().err());
-        if self.image.is_none()
+        // The last picture of a device that left would look as if it could still be used.
+        if (self.image.is_none() || self.gone())
             && let Some(guide) = error.and_then(|e| orbit_studio::setup::guide(e))
         {
             return view.child(
@@ -449,7 +488,7 @@ impl Studio {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .p_6()
+                    .p(px(self.around_card()))
                     .child(self.setup_card(guide, cx)),
             );
         }
@@ -466,13 +505,17 @@ impl Studio {
                 },
             };
             return view.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_6()
-                    .child(div().max_w(px(520.)).text_sm().text_center().text_color(c(MUTED)).child(msg)),
+                div().size_full().flex().flex_col().items_center().justify_center().p(px(self.around_card())).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .max_w(px(520.))
+                        .text_sm()
+                        .text_center()
+                        .text_color(c(MUTED))
+                        .child(self.mark("screen-says".into()))
+                        .child(msg),
+                ),
             );
         };
         let (ox, oy) = (f32::from(origin.x), f32::from(origin.y));

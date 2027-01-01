@@ -21,6 +21,7 @@ const ENGINE: &[&str] = &[
     "orbit-runner",
     "orbit-scheduler",
     "orbit-report",
+    "orbit-runlog",
     "orbit-cli",
     // GUI-free on purpose: the desktop logic is tested headless.
     "orbit-studio",

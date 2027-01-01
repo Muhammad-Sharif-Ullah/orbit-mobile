@@ -13,6 +13,7 @@ use saphyr::{LoadableYamlNode, MarkedYamlOwned as Node, ScalarOwned, YamlDataOwn
 
 use crate::ast::*;
 use crate::diag::{Diagnostic, Severity, suggest};
+use crate::run_on::RunOn;
 use crate::template::Template;
 
 /// Top-level keys a flow may have.
@@ -25,6 +26,7 @@ pub const FLOW_KEYS: &[&str] = &[
     "env",
     "data",
     "needs",
+    "run_on",
     "timeout",
     "defaults",
     "show_touches",
@@ -32,6 +34,12 @@ pub const FLOW_KEYS: &[&str] = &[
     "steps",
     "teardown",
 ];
+
+/// Keys of the long form of `run_on:`.
+pub const RUN_ON_KEYS: &[&str] = &["devices", "order", "start", "stop_after"];
+
+/// Keys of a devices file (`orbit run --devices`).
+pub const DEVICES_FILE_KEYS: &[&str] = &["version", "devices", "same_test", "order", "start", "stop_after"];
 
 /// Every step key the parser accepts. The JSON Schema must list exactly these (tested).
 pub const STEP_KEYS: &[&str] = &[
@@ -110,7 +118,8 @@ const SELECTOR_KEYS: &[&str] = &[
     "point",
 ];
 
-const CONDITION_KEYS: &[&str] = &["visible", "not_visible", "platform", "env", "expr", "all", "any", "not"];
+pub const CONDITION_KEYS: &[&str] =
+    &["visible", "not_visible", "platform", "device", "env", "expr", "all", "any", "not"];
 
 /// The result of parsing one file: the flow (if it was readable enough to build) and every
 /// diagnostic found on the way.
@@ -122,8 +131,7 @@ pub struct Parsed {
 
 /// Parse flow source text. `path` is used for messages and to resolve relative paths.
 pub fn parse_flow(src: &str, path: &Path) -> Parsed {
-    let mut p =
-        Parser { file: path.to_path_buf(), lines: src.lines().map(str::to_string).collect(), diags: Vec::new() };
+    let mut p = Parser::new(src, path);
     let docs = match Node::load_from_str(src) {
         Ok(d) => d,
         Err(e) => {
@@ -141,6 +149,30 @@ pub fn parse_flow(src: &str, path: &Path) -> Parsed {
     }
     let flow = p.flow(root);
     Parsed { flow, diagnostics: p.diags }
+}
+
+/// Parse the text of a devices file: `version: 1`, `devices:` and how to run on them.
+pub fn parse_devices_file(src: &str, path: &Path) -> Result<RunOn, Vec<Diagnostic>> {
+    let mut p = Parser::new(src, path);
+    let docs = Node::load_from_str(src).map_err(|e| {
+        let m = e.marker();
+        p.push(Severity::Error, m.line(), m.col() + 1, format!("invalid YAML: {}", e.info()), None);
+        std::mem::take(&mut p.diags)
+    })?;
+    let run_on = match docs.first().and_then(|root| Some((root, entries(root)?))) {
+        Some((root, es)) => p.devices_file(root, es),
+        None => {
+            p.push(
+                Severity::Error,
+                0,
+                0,
+                "a devices file must be a mapping".into(),
+                Some("start with `version: 1`, then `devices:` with a list of names".into()),
+            );
+            RunOn::default()
+        }
+    };
+    if p.diags.is_empty() { Ok(run_on) } else { Err(p.diags) }
 }
 
 /// Read and parse a flow file.
@@ -206,6 +238,10 @@ fn pos(n: &Node) -> Pos {
 }
 
 impl Parser {
+    fn new(src: &str, path: &Path) -> Self {
+        Self { file: path.to_path_buf(), lines: src.lines().map(str::to_string).collect(), diags: Vec::new() }
+    }
+
     fn push(&mut self, severity: Severity, line: usize, col: usize, message: String, hint: Option<String>) {
         let snippet = line.checked_sub(1).and_then(|i| self.lines.get(i)).cloned();
         self.diags.push(Diagnostic { severity, file: self.file.clone(), line, col, message, hint, snippet });
@@ -336,6 +372,7 @@ impl Parser {
             env: Vec::new(),
             data: None,
             needs: Vec::new(),
+            run_on: None,
             timeout: Duration::from_secs(600),
             defaults: Defaults::default(),
             show_touches: true,
@@ -372,6 +409,7 @@ impl Parser {
                 "env" => flow.env = self.var_map(v, "env"),
                 "data" => flow.data = self.data(v),
                 "needs" => flow.needs = self.string_list(v, "needs"),
+                "run_on" => flow.run_on = Some(self.run_on(v)),
                 "timeout" => {
                     if let Some(d) = self.duration(v, "timeout") {
                         flow.timeout = d;
@@ -396,6 +434,89 @@ impl Parser {
             self.err_hint(root, "the flow has no `steps:`", "add `steps:` with at least one step, e.g. `- launch`");
         }
         Some(flow)
+    }
+
+    fn run_on(&mut self, v: &Node) -> RunOn {
+        let mut r = RunOn::default();
+        match entries(v) {
+            Some(es) => {
+                for (k, kn, val) in es {
+                    if !self.run_on_key(&mut r, &k, val) {
+                        self.unknown_key(kn, &k, "run_on", RUN_ON_KEYS);
+                    }
+                }
+            }
+            None if is_null(v) => self.err_hint(
+                v,
+                "`run_on` is empty",
+                "name the devices, e.g. `run_on: [iPhone 18 Pro, Pixel_9a]`, or remove the line",
+            ),
+            None => r.devices = self.device_names(v),
+        }
+        // Named in the test itself, the devices all run this test.
+        r.same_test = (!r.devices.is_empty()).then_some(true);
+        r
+    }
+
+    fn devices_file(&mut self, root: &Node, es: Vec<(String, &Node, &Node)>) -> RunOn {
+        let mut r = RunOn::default();
+        let (mut version, mut devices) = (false, false);
+        for (k, kn, v) in es {
+            match k.as_str() {
+                "version" => {
+                    version = true;
+                    if let Some(other) = self.uint(v, "version").filter(|n| *n != 1) {
+                        self.err_hint(
+                            v,
+                            format!("devices file version {other} is not supported"),
+                            "write `version: 1`, or upgrade Orbit",
+                        );
+                    }
+                }
+                "same_test" => r.same_test = self.boolean(v, "same_test"),
+                _ => {
+                    devices |= k == "devices";
+                    if !self.run_on_key(&mut r, &k, v) {
+                        self.unknown_key(kn, &k, "devices file", DEVICES_FILE_KEYS);
+                    }
+                }
+            }
+        }
+        if !version {
+            self.err_hint(root, "the devices file has no version", "add `version: 1` as its first line");
+        }
+        if !devices {
+            self.err_hint(root, "the devices file names no devices", "add `devices:` with a list of names");
+        }
+        r
+    }
+
+    /// The keys a test and a devices file share. `false` if `key` is none of them.
+    fn run_on_key(&mut self, r: &mut RunOn, key: &str, v: &Node) -> bool {
+        match key {
+            "devices" => r.devices = self.device_names(v),
+            "order" => r.order = self.word(v, "order", "use together or one-by-one"),
+            "start" => r.start = self.word(v, "start", "use hidden or window; leave it out to start nothing"),
+            "stop_after" => r.stop_after = self.boolean(v, "stop_after"),
+            _ => return false,
+        }
+        true
+    }
+
+    fn device_names(&mut self, v: &Node) -> Vec<String> {
+        let names = self.string_list(v, "devices");
+        if names.iter().any(|n| n.trim().is_empty()) || seq(v).is_some_and(Vec::is_empty) {
+            self.err_hint(v, "devices has an empty name or no name", "`orbit devices --all` lists the names");
+        }
+        names
+    }
+
+    fn word<T: std::str::FromStr>(&mut self, v: &Node, what: &str, hint: &str) -> Option<T> {
+        let word = scalar(v).and_then(|s| s.parse().ok());
+        if word.is_none() {
+            self.err_hint(v, format!("unknown {what}"), hint);
+        }
+        word
     }
 
     fn app(&mut self, v: &Node) -> AppId {
@@ -1056,6 +1177,18 @@ impl Parser {
                         return None;
                     }
                 },
+                "device" => match scalar(val).as_deref() {
+                    Some("real") => Condition::RealDevice(true),
+                    Some("virtual") => Condition::RealDevice(false),
+                    _ => {
+                        self.err_hint(
+                            val,
+                            "unknown kind of device",
+                            "use real (a phone or tablet) or virtual (an emulator or simulator)",
+                        );
+                        return None;
+                    }
+                },
                 "env" => Condition::Env(self.var_map(val, "env")),
                 "expr" => {
                     let e = self.string(val, "expr")?;
@@ -1228,6 +1361,14 @@ mod tests {
 
     fn errors(src: &str) -> Vec<Diagnostic> {
         parse_flow(src, Path::new("t.yaml")).diagnostics.into_iter().filter(|d| d.is_error()).collect()
+    }
+
+    #[test]
+    fn a_wrong_kind_of_device_is_told_what_to_write() {
+        let e = errors("app: a.b\nsteps:\n  - home:\n    when: { device: emulator }\n");
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].message, "unknown kind of device");
+        assert!(e[0].hint.as_deref().is_some_and(|h| h.contains("virtual (an emulator")), "{e:?}");
     }
 
     #[test]

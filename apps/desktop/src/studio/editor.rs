@@ -12,12 +12,14 @@ use gpui::{
     Pixels, Point as GPoint, Stateful, Window, canvas, deferred, div, point, prelude::*, px,
 };
 use orbit_core::StepStatus;
+use orbit_studio::beside::Column;
 use orbit_studio::complete::{Known, complete};
 use orbit_studio::look::{EditorColors, Rgba8};
 use orbit_studio::text::{Move, Pos};
 use orbit_studio::timing;
 
 use super::Studio;
+use super::beside_view::{Times, columns};
 use crate::icons::{Icon, icon};
 use crate::theme::{
     ACCENT, CARD, FAIL, FAINT, HOVER, Kind, LINE, MENU, MUTED, PASS, SELECTED, TEXT, WARN, alpha, button_icon, c,
@@ -25,13 +27,15 @@ use crate::theme::{
 };
 
 const PAD_TOP: f32 = 6.;
-/// Room at the end of the longest line for the step times, which are drawn over the text's area.
+/// Room at the end of the longest line for the times of one device, which are drawn over the text's area.
 const TIMES_W: f32 = 72.;
+/// The gap after the last column of times.
+const COLUMNS_END: f32 = 12.;
 
 /// How wide the code of a line with a step time may be, in an editor `width` wide that is
-/// scrolled to `x` (0 or less): it stops where the time begins.
-fn room_beside_time(width: f32, text_x: f32, x: f32) -> f32 {
-    (width - TIMES_W - text_x - x).max(0.)
+/// scrolled to `x` (0 or less): it stops where the times begin, which take `times`.
+fn room_beside_time(width: f32, times: f32, text_x: f32, x: f32) -> f32 {
+    (width - times - text_x - x).max(0.)
 }
 
 impl Studio {
@@ -44,7 +48,14 @@ impl Studio {
         (self.font() * 20. / 13.).round()
     }
 
-    pub(super) fn editor(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `beside`: a column of times per device instead of the selected one's.
+    pub(super) fn editor(
+        &self,
+        beside: Option<&Times>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let head = beside.map(|t| self.column_heads(t));
         div()
             .flex_1()
             .min_w(px(200.))
@@ -56,13 +67,14 @@ impl Studio {
             .border_1()
             .border_color(c(LINE))
             .bg(c(CARD))
-            .child(self.tab_strip(cx))
+            .child(div().relative().flex_none().child(self.room("tabs")).child(self.tab_strip(cx)))
             .child(self.editor_toolbar(cx))
-            .child(self.code(window, cx))
+            .children(head)
+            .child(self.code(beside, window, cx))
             .children(self.problem_bar())
     }
 
-    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut strip = div()
             .id("tabs")
             .flex()
@@ -73,11 +85,21 @@ impl Studio {
             .flex_none()
             .border_b_1()
             .border_color(c(LINE))
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .track_scroll(&self.tabs_scroll);
         let current = (!self.untitled).then(|| self.doc.path().to_path_buf());
         let mut tabs: Vec<Option<PathBuf>> = self.tabs.iter().cloned().map(Some).collect();
         if self.untitled {
             tabs.push(None);
+        }
+        // Another file or another width: the open file's tab comes into view. Otherwise the
+        // row stays where the person scrolled it.
+        let seen = (current.clone(), self.tabs_scroll.bounds().size.width);
+        if *self.tab_seen.borrow() != seen {
+            if let Some(i) = tabs.iter().position(|t| *t == current) {
+                self.tabs_scroll.scroll_to_item(i);
+            }
+            self.tab_seen.replace(seen);
         }
         for (i, tab) in tabs.into_iter().enumerate() {
             let active = tab == current;
@@ -103,6 +125,7 @@ impl Studio {
                     .cursor_pointer()
                     .when(active, |d| d.bg(c(SELECTED)))
                     .when(!active, |d| d.hover(|s| s.bg(c(HOVER))))
+                    .when(active, |d| d.relative().child(self.part_of("tabs", "open")))
                     .text_color(c(if active { TEXT } else { MUTED }))
                     .child(icon(Icon::File, 14.).text_color(c(if active { ACCENT } else { MUTED })))
                     .child(div().text_sm().child(name))
@@ -137,7 +160,12 @@ impl Studio {
         strip
     }
 
-    fn editor_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// How many lines of code there is room for (self-test).
+    pub fn code_lines_in_sight(&self) -> f32 {
+        f32::from(self.editor_area.get().size.height) / self.line_h()
+    }
+
+    fn editor_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let has = self.selected_step.is_some();
         let idle = self.run_cancel.is_none();
         let steps = self.step_status.len();
@@ -153,6 +181,20 @@ impl Studio {
         } else {
             ("✓ Valid flow".to_string(), PASS)
         };
+        // Little room: first the words of the check go, then those of the button.
+        let room = match f32::from(self.editor_area.get().size.width) {
+            w if w > 0. => w,
+            _ => f32::MAX,
+        };
+        let short = room < 330.;
+        // The mark and the number.
+        let few = check.0.split(' ').take(if errors + warnings > 0 { 2 } else { 1 }).collect::<Vec<_>>().join(" ");
+        let run_step = cx.listener(|s, _: &ClickEvent, _, cx| {
+            if let Some(i) = s.selected_step {
+                s.run_step(i, cx);
+            }
+        });
+        let can_run = has && self.device().is_some() && idle && errors == 0;
         div()
             .flex()
             .items_center()
@@ -162,18 +204,13 @@ impl Studio {
             .flex_none()
             .border_b_1()
             .border_color(c(LINE))
-            .child(small(button_icon(
-                "step-run",
-                Some(Icon::Play),
-                "Run Step",
-                Kind::Secondary,
-                has && self.device().is_some() && idle && errors == 0,
-                cx.listener(|s, _: &ClickEvent, _, cx| {
-                    if let Some(i) = s.selected_step {
-                        s.run_step(i, cx);
-                    }
-                }),
-            )))
+            .relative()
+            .child(self.room("steps"))
+            .child(if room < 270. {
+                small(icon_button("step-run", "Run this step", Icon::Play, can_run, run_step))
+            } else {
+                small(button_icon("step-run", Some(Icon::Play), "Run Step", Kind::Secondary, can_run, run_step))
+            })
             .child(small(icon_button(
                 "run-from",
                 "Run from here: go on from this step, on the screen as it is (⇧⌘R)",
@@ -207,7 +244,19 @@ impl Studio {
                 cx.listener(|s, _: &ClickEvent, _, cx| s.remove_step(cx)),
             )))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(c(check.1)).child(check.0))
+            .child(
+                div()
+                    .id("check")
+                    .relative()
+                    .flex_none()
+                    .min_w(px(14.))
+                    .child(self.part_of("steps", "check"))
+                    .text_xs()
+                    .text_color(c(check.1))
+                    .whitespace_nowrap()
+                    .when(short, |d| d.tooltip(crate::theme::tip_text(check.0.clone().into())))
+                    .child(if short { few } else { check.0 }),
+            )
             .when(steps > 0 && f32::from(self.editor_area.get().size.width) >= 440., |d| {
                 d.child(div().w(px(1.)).h(px(14.)).mx_2().bg(c(LINE))).child(
                     div().text_xs().text_color(c(MUTED)).whitespace_nowrap().child(match self.times.running() {
@@ -222,7 +271,7 @@ impl Studio {
     }
 
     /// The first problem, under the text.
-    fn problem_bar(&self) -> Option<impl IntoElement> {
+    fn problem_bar(&self) -> Option<impl IntoElement + use<>> {
         let (line, msg, error) = self.diagnostics.first()?;
         Some(
             div()
@@ -252,7 +301,7 @@ impl Studio {
         self.char_w.get()
     }
 
-    fn code(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn code(&self, beside: Option<&Times>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let cw = self.char_width(window);
         let e = editor_colors();
         let tint = |r: Rgba8| fixed_alpha(r.0, r.1);
@@ -263,7 +312,11 @@ impl Studio {
         let text_x = gutter + 22.;
         self.text_x.set(text_x);
         let area_w = f32::from(self.editor_area.get().size.width);
-        let room = room_beside_time(area_w, text_x, f32::from(self.editor_scroll.offset().x));
+        let times_w = beside.map_or(TIMES_W, |t| {
+            let (shown, w) = columns(area_w - text_x, t.beside.devices.len());
+            shown as f32 * w + COLUMNS_END
+        });
+        let room = room_beside_time(area_w, times_w, text_x, f32::from(self.editor_scroll.offset().x));
         let focused = self.editor_focus.is_focused(window);
         let sel = self.buf.selection();
         let cursor = self.buf.cursor();
@@ -271,21 +324,25 @@ impl Studio {
         let step_of = |line: usize| ranges.iter().position(|r| r.contains(&line));
         let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
         let mut content =
-            div().flex().flex_col().pt(px(PAD_TOP)).pb(px(120.)).min_w(px(text_x + longest * cw + TIMES_W)).w_full();
+            div().flex().flex_col().pt(px(PAD_TOP)).pb(px(120.)).min_w(px(text_x + longest * cw + times_w)).w_full();
         for (n, line) in lines.iter().enumerate() {
             let step = step_of(n);
             let first = step.is_some_and(|k| ranges[k].start == n);
             let in_step = step.is_some() && step == self.selected_step;
-            let running = step.is_some() && step == self.times.running();
+            // With a column per device, the columns say how each one is doing.
+            let running = beside.is_none() && step.is_some() && step == self.times.running();
+            let failed = beside.zip(step).is_some_and(|(t, k)| t.failed(k));
             let problem = self.diagnostics.iter().find(|d| d.0 == n);
             let mark = if let Some(p) = problem {
                 div().text_color(on_editor(if p.2 { FAIL } else { WARN })).child("●")
             } else if first {
-                let status = step.and_then(|k| self.step_status.get(k).copied().flatten());
+                let status = step.filter(|_| beside.is_none());
+                let status = status.and_then(|k| self.step_status.get(k).copied().flatten());
                 let (glyph, color) = step_mark(status);
                 match status {
                     _ if running => div().text_color(on_editor(ACCENT)).child("▸"),
                     Some(_) => div().text_color(on_editor(color)).font_weight(FontWeight::BOLD).child(glyph),
+                    None if beside.is_some() => div(),
                     None => div().text_color(on_editor(LINE)).child("○"),
                 }
             } else {
@@ -300,6 +357,8 @@ impl Studio {
                 .w_full()
                 .bg(if running {
                     alpha(ACCENT, 0.18)
+                } else if failed {
+                    alpha(FAIL, 0.16)
                 } else if in_step {
                     alpha(ACCENT, 0.08)
                 } else if current {
@@ -343,7 +402,10 @@ impl Studio {
                         .bg(selection),
                 );
             }
-            let timed = ranges.iter().position(|r| r.start == n).is_some_and(|i| self.times.get(i).is_some());
+            let timed = ranges
+                .iter()
+                .position(|r| r.start == n)
+                .is_some_and(|i| beside.is_some() || self.times.get(i).is_some());
             row = row.child(
                 div().overflow_hidden().when(timed && area_w > 0., |d| d.max_w(px(room))).child(highlight(line, &e)),
             );
@@ -416,7 +478,10 @@ impl Studio {
                     .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.selecting = false))
                     .child(content),
             )
-            .children(self.step_times(&ranges))
+            .children(match beside {
+                Some(t) => self.times_per_device(t, &ranges, area_w - text_x),
+                None => self.step_times(&ranges),
+            })
             .children(self.suggestion_list(cx))
     }
 
@@ -454,6 +519,70 @@ impl Studio {
                     .text_size(px(11.))
                     .text_color(on_editor(color))
                     .child(timing::text(took)),
+            );
+        }
+        out
+    }
+
+    /// The file and, over their columns, the devices.
+    fn column_heads(&self, times: &Times) -> Div {
+        let devices = &times.beside.devices;
+        let (shown, w) = columns(f32::from(self.editor_area.get().size.width) - self.text_x.get(), devices.len());
+        let path = self.doc.path();
+        let mut file = path.strip_prefix(&self.root).unwrap_or(path).display().to_string();
+        if shown < devices.len() {
+            file = format!("{file} (+{} more devices)", devices.len() - shown);
+        }
+        let head = |d: &Column| {
+            div()
+                .w(px(w))
+                .flex_none()
+                .pl_2()
+                .flex()
+                .justify_end()
+                .child(div().min_w_0().truncate().child(d.short.clone()))
+        };
+        div()
+            .flex()
+            .items_center()
+            .h(px(30.))
+            .flex_none()
+            .pl(px(self.text_x.get()))
+            .pr(px(COLUMNS_END))
+            .border_b_1()
+            .border_color(c(LINE))
+            .text_xs()
+            .text_color(c(MUTED))
+            .child(div().flex_1().min_w_0().truncate().child(file))
+            .children(devices.iter().take(shown).map(head))
+    }
+
+    /// Each step's time on each device, in a column per device.
+    fn times_per_device(&self, times: &Times, ranges: &[std::ops::Range<usize>], room: f32) -> Vec<Div> {
+        let (shown, w) = columns(room, times.beside.devices.len());
+        let (top, height) = (f32::from(self.editor_scroll.offset().y), f32::from(self.editor_area.get().size.height));
+        let mut out = Vec::new();
+        for (step, r) in ranges.iter().enumerate() {
+            let y = PAD_TOP + r.start as f32 * self.line_h() + top;
+            if y < -self.line_h() || y > height {
+                continue;
+            }
+            let cells = (0..shown).map(|d| {
+                let (text, role) = self.beat(times, step, d).unwrap_or((String::new(), MUTED));
+                div().w(px(w)).flex_none().flex().justify_end().text_color(on_editor(role)).child(text)
+            });
+            out.push(
+                div()
+                    .absolute()
+                    .top(px(y))
+                    .right(px(COLUMNS_END))
+                    .h(px(self.line_h()))
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .font_family(mono())
+                    .text_size(px(11.))
+                    .children(cells),
             );
         }
         out
@@ -844,7 +973,7 @@ impl Studio {
     }
 
     /// The text changed by typing: update the flow, check it, save it a moment later.
-    fn buffer_edited(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn buffer_edited(&mut self, cx: &mut Context<Self>) {
         self.doc = orbit_flow::FlowDoc::new(self.buf.text(), self.doc.path().to_path_buf());
         self.check_doc();
         self.dirty = true;
@@ -872,6 +1001,7 @@ impl Studio {
             self.diagnostics.clear();
             self.step_status.clear();
             self.times.reset(0);
+            self.doc_run_on = Default::default();
             return;
         }
         let parsed = orbit_flow::parse_flow(&self.doc.text(), self.doc.path());
@@ -881,6 +1011,12 @@ impl Studio {
             .map(|d| (d.line.saturating_sub(1), d.message.clone(), d.severity == orbit_flow::Severity::Error))
             .collect();
         self.diagnostics.sort_by_key(|d| (!d.2, d.0));
+        self.doc_run_on = parsed.flow.and_then(|f| f.run_on).unwrap_or_default();
+        for (path, says) in &mut self.side.says {
+            if path == self.doc.path() {
+                *says = self.doc_run_on.clone();
+            }
+        }
         let n = self.doc.step_count().unwrap_or(0);
         self.step_status.resize(n, None);
         self.times.resize(n);
@@ -958,8 +1094,9 @@ mod tests {
 
     #[test]
     fn code_stops_where_the_step_time_begins() {
-        assert_eq!(room_beside_time(700., 60., 0.), 568.);
-        assert_eq!(room_beside_time(700., 60., -100.), 668., "scrolled to the right");
-        assert_eq!(room_beside_time(100., 60., 0.), 0.);
+        assert_eq!(room_beside_time(700., 72., 60., 0.), 568.);
+        assert_eq!(room_beside_time(700., 72., 60., -100.), 668., "scrolled to the right");
+        assert_eq!(room_beside_time(100., 72., 60., 0.), 0.);
+        assert_eq!(room_beside_time(700., 270., 60., 0.), 370., "three devices");
     }
 }

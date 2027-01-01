@@ -3,6 +3,7 @@
 version: 1
 name: iOS Settings tour
 app: com.apple.Preferences
+platform: ios
 tags: [ios]
 steps:
   - launch

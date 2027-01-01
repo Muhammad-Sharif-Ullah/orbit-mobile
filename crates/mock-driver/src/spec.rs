@@ -6,10 +6,14 @@
 //! start: login
 //! screens:
 //!   login: login.xml                       # a uiautomator dump, relative to this file
-//!   home: { dump: home.xml, png: home.png, volatile: [clock] }
+//!   home: { dump: home.xml, png: home.png, volatile: [clock], log: ["home is shown"] }
 //! transitions:
 //!   - { from: login, tap: login, to: home, delay: 800ms, animate: 2 }
 //!   - { from: "*", key: back, to: login }
+//! log: ["the app starts"]                  # what the app writes to its log
+//! servers: ["203.0.113.7:443"]             # whom it is connected to
+//! crash: "StateError: no user"             # what is thrown on a transition to `!crash`
+//! start_time: 420ms                        # how long it says its start took
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -44,6 +48,14 @@ fn get<'a>(node: &'a MarkedYamlOwned, key: &str) -> Option<&'a MarkedYamlOwned> 
     }
 }
 
+/// The list of texts under `key`; none when there is no list.
+fn texts(node: &MarkedYamlOwned, key: &str) -> Vec<String> {
+    match get(node, key).map(|n| &n.data) {
+        Some(YamlDataOwned::Sequence(items)) => items.iter().filter_map(s).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Load a spec file and every dump it names.
 pub fn load_spec(path: &Path) -> Result<MockApp, SpecError> {
     let invalid = |message: String| SpecError::Invalid { path: path.to_path_buf(), message };
@@ -57,22 +69,28 @@ pub fn load_spec(path: &Path) -> Result<MockApp, SpecError> {
     let start = get(root, "start").and_then(s).ok_or_else(|| invalid("missing `start`".into()))?;
 
     let mut app = MockApp { package, start, ..Default::default() };
+    app.log = texts(root, "log");
+    app.crash = get(root, "crash").and_then(s).unwrap_or_default();
+    for a in texts(root, "servers") {
+        let server =
+            a.parse().map_err(|_| invalid(format!("servers: {a:?} is not an address like 203.0.113.7:443")))?;
+        app.servers.push(server);
+    }
+    if let Some(t) = get(root, "start_time").and_then(s) {
+        app.start_time = Some(orbit_core::parse_duration(&t).map_err(|e| invalid(format!("start_time: {e}")))?);
+    }
     let Some(YamlDataOwned::Mapping(screens)) = get(root, "screens").map(|n| &n.data) else {
         return Err(invalid("`screens` must be a mapping of name: dump.xml".into()));
     };
     for (k, v) in screens.iter() {
         let name = s(k).ok_or_else(|| invalid("screen names must be strings".into()))?;
-        let (dump, png, volatile) = match s(v) {
-            Some(file) => (file, None, Vec::new()),
+        let (dump, png, volatile, log) = match s(v) {
+            Some(file) => (file, None, Vec::new(), Vec::new()),
             None => {
                 let dump =
                     get(v, "dump").and_then(s).ok_or_else(|| invalid(format!("screen {name}: missing `dump`")))?;
                 let png = get(v, "png").and_then(s);
-                let volatile = match get(v, "volatile").map(|n| &n.data) {
-                    Some(YamlDataOwned::Sequence(items)) => items.iter().filter_map(s).collect(),
-                    _ => Vec::new(),
-                };
-                (dump, png, volatile)
+                (dump, png, texts(v, "volatile"), texts(v, "log"))
             }
         };
         let xml = read(&dir.join(&dump))?;
@@ -81,6 +99,7 @@ pub fn load_spec(path: &Path) -> Result<MockApp, SpecError> {
             let p = dir.join(&png);
             screen.png = Some(std::fs::read(&p).map_err(|source| SpecError::Io { path: p, source })?);
         }
+        screen.log = log;
         for v in volatile {
             let idx = screen
                 .hierarchy

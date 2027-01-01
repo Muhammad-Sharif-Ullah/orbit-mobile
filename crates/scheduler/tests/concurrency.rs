@@ -12,7 +12,7 @@ use orbit_driver::Driver;
 use orbit_mock::build::login_app;
 use orbit_mock::{Faults, MockDevice};
 use orbit_runner::{EventSink, RunConfig};
-use orbit_scheduler::{DeviceSlot, SchedulerConfig, Strategy, Summary, expand, run_all};
+use orbit_scheduler::{DeviceSlot, SchedulerConfig, Strategy, Summary, Turns, expand, run_all};
 use tokio_util::sync::CancellationToken;
 
 struct Dir(PathBuf);
@@ -112,6 +112,27 @@ async fn shard_runs_every_item_once_across_devices() {
     let items: Vec<usize> = s.outcomes.iter().map(|o| o.item).collect();
     assert_eq!(items, (0..12).collect::<Vec<_>>());
     assert_eq!(s.exit_code(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recorded_run_names_each_device_before_its_first_job() {
+    let dir = Dir::new("devices");
+    let f = flows(4);
+    let run_cfg = RunConfig { record: true, ..Default::default() };
+    let cfg = SchedulerConfig { strategy: Strategy::Replicate, run: run_cfg, ..Default::default() };
+    let (_, events) = run(&dir, &refs(&f), mocks(2), cfg, CancellationToken::new()).await;
+    let mut named = Vec::new();
+    for e in &events {
+        match e {
+            RunEvent::Device { info } => named.push(info.id.clone()),
+            RunEvent::JobStarted { device, .. } => assert!(named.contains(device)),
+            _ => {}
+        }
+    }
+    assert_eq!(named.len(), 2);
+
+    let (_, events) = run(&dir, &refs(&f), mocks(2), SchedulerConfig::default(), CancellationToken::new()).await;
+    assert!(!events.iter().any(|e| matches!(e, RunEvent::Device { .. })));
 }
 
 #[tokio::test(start_paused = true)]
@@ -326,4 +347,60 @@ async fn stress_random_disconnects() {
         assert!(s.count(FlowStatus::Passed) >= 30, "round {round}: most work survives 3 unplugs");
         assert_one_job_per_device(&events);
     }
+}
+
+/// Devices that take part one after the other: still one run.
+#[tokio::test(start_paused = true)]
+async fn turns_are_one_run() {
+    let dir = Dir::new("turns");
+    let ios_only = format!("platform: ios\n{PASSING}");
+    let paths = [dir.write("a.yaml", PASSING), dir.write("b.yaml", PASSING), dir.write("c.yaml", &ios_only)];
+    let set = orbit_flow::load(&paths);
+    let items = expand(&set, &set.roots).unwrap();
+    let mut slots = Vec::new();
+    // Not in the order of their ids: the order asked for must stay.
+    for n in ["z", "a", "m"] {
+        slots.push(slot(MockDevice::new(n).with_app(login_app())).await);
+    }
+    let infos = slots.iter().map(|s| s.info.clone()).collect();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = SchedulerConfig {
+        run: RunConfig { artifacts_dir: dir.0.join("artifacts"), ..RunConfig::default() },
+        ..Default::default()
+    };
+    let mut turns = Turns::new(infos, items, Arc::new(set), cfg, EventSink::new(tx));
+    let cancel = CancellationToken::new();
+    turns.run(0, slots[0].clone(), &cancel).await;
+    turns.not_run(1, FlowStatus::Error, "it did not start");
+    turns.run(2, slots[2].clone(), &cancel).await;
+    let s = turns.finish();
+
+    let got: Vec<_> = s.outcomes.iter().map(|o| (o.item, o.result.device.as_str(), o.result.status)).collect();
+    use FlowStatus::{Error, Passed, Skipped};
+    assert_eq!(
+        got,
+        [
+            (0, "z", Passed),
+            (0, "a", Error),
+            (0, "m", Passed),
+            (1, "z", Passed),
+            (1, "a", Error),
+            (1, "m", Passed),
+            (2, "-", Skipped)
+        ]
+    );
+    assert_eq!(s.outcomes[1].result.message.as_deref(), Some("it did not start"));
+    assert_eq!(s.devices.len(), 3);
+    let mut jobs: Vec<u64> = s.outcomes.iter().map(|o| o.result.job).filter(|j| *j > 0).collect();
+    jobs.sort();
+    assert_eq!(jobs, [1, 2, 3, 4]);
+
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert!(matches!(events.first(), Some(RunEvent::RunStarted { jobs: 6, devices: 3 })), "{:?}", events.first());
+    assert!(matches!(events.last(), Some(RunEvent::RunFinished { passed: 4, errors: 2, skipped: 1, .. })));
+    let whole = |e: &&RunEvent| matches!(e, RunEvent::RunStarted { .. } | RunEvent::RunFinished { .. });
+    assert_eq!(events.iter().filter(whole).count(), 2);
 }

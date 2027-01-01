@@ -4,6 +4,7 @@
 //! - [`adb`] runs the binary: every call has a timeout and is killed when cancelled.
 
 pub mod adb;
+pub mod emulator;
 pub mod error;
 pub mod parse;
 pub mod wireless;

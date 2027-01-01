@@ -45,7 +45,11 @@ impl Studio {
             return;
         }
         // Folded only for want of room: the next start has it open again.
-        let sizes = Panels { left_open: self.sizes.left_open || self.narrow.1, ..self.sizes };
+        let sizes = Panels {
+            left_open: self.sizes.left_open || self.narrow.1,
+            props_open: self.sizes.props_open || self.tight.1,
+            ..self.sizes
+        };
         if let Some(f) = file() {
             if let Some(dir) = f.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -61,7 +65,10 @@ impl Studio {
                 self.sizes.left_open = !self.sizes.left_open;
                 self.narrow.1 = false;
             }
-            Split::Props => self.sizes.props_open = !self.sizes.props_open,
+            Split::Props => {
+                self.sizes.props_open = !self.sizes.props_open;
+                self.tight.1 = false;
+            }
             Split::Bottom => self.sizes.bottom_open = !self.sizes.bottom_open,
             Split::Preview | Split::Tree => return,
         }
@@ -89,6 +96,36 @@ impl Studio {
         }
     }
 
+    /// What the panels of the Tests page have, without the gaps between them.
+    fn panels_width(window: &Window) -> f32 {
+        f32::from(window.viewport_size().width) - SPLIT_W - EDGE - 2. * PAD - 2. - 2. * SPLIT_W
+    }
+
+    /// The Inspector folds when it no longer fits beside the code and the device, and comes back
+    /// with the room. It can still be opened in between; see `code_gives_way`.
+    pub(super) fn fit_inspector(&mut self, window: &Window) {
+        let tight = !self.sizes.inspector_fits(Self::panels_width(window));
+        if tight == self.tight.0 {
+            return;
+        }
+        if tight {
+            self.tight = (true, self.sizes.props_open);
+            self.sizes.props_open = false;
+        } else {
+            self.sizes.props_open |= self.tight.1;
+            self.tight = (false, false);
+        }
+    }
+
+    /// The Inspector is open where not all fit: the device and its elements, without the code.
+    pub fn code_gives_way(&self) -> bool {
+        self.tight.0 && self.sizes.props_open && !self.side.open && self.own_window.is_none()
+    }
+
+    pub fn inspector_open(&self) -> bool {
+        self.sizes.props_open
+    }
+
     /// How wide the preview is: as wide as the device needs at full height, unless it was
     /// dragged to a size.
     pub(super) fn preview_width(&self, window: &Window) -> f32 {
@@ -96,12 +133,7 @@ impl Studio {
         let (w, h) = self.screen_size().unwrap_or((9., 19.5));
         // Toolbar, status line, the preview's header, and the bezel.
         let picture_h = f32::from(view.height) - crate::window::BAR_H - STATUS_H - 2. * PAD - 2. - HEADER_H - 24.;
-        let width = self.sizes.preview_width(
-            f32::from(view.width) - SPLIT_W - EDGE - 2. * PAD - 2. - 2. * SPLIT_W,
-            picture_h,
-            w / h,
-            TOOLS_W + 24.,
-        );
+        let width = self.sizes.preview_width(Self::panels_width(window), picture_h, w / h, TOOLS_W + 24.);
         self.preview_w.set(width);
         width
     }
@@ -111,7 +143,7 @@ impl Studio {
             Split::Left => self.sizes.left,
             Split::Preview => self.preview_w.get(),
             Split::Props => self.sizes.props,
-            Split::Bottom => self.sizes.bottom,
+            Split::Bottom => self.bottom_h.get(),
             Split::Tree => self.sizes.tree,
         }
     }
@@ -157,6 +189,9 @@ impl Studio {
 
     /// Mouse moves anywhere in the window while an edge is dragged.
     pub(super) fn on_drag_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.scrub(ev, cx) {
+            return;
+        }
         let Some(d) = self.drag else { return };
         if ev.pressed_button != Some(MouseButton::Left) {
             self.end_drag(cx);
@@ -173,6 +208,7 @@ impl Studio {
     }
 
     pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.results.dragging = None;
         if self.drag.take().is_some() {
             self.save_panels();
             cx.notify();

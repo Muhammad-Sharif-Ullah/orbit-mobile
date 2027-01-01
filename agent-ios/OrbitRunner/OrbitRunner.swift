@@ -33,6 +33,7 @@
 
 import AVFoundation
 import Foundation
+import ImageIO
 import Network
 import CoreLocation
 import XCTest
@@ -50,15 +51,13 @@ final class OrbitRunner: XCTestCase {
         if env["ORBIT_IOS_WAIT_IDLE"] != "1" {
             OrbitRunner.skipIdleWait()
         }
+        OrbitRunner.leaveAlertsAlone()
         let server = try Server(host: host, port: port)
         server.start()
         print("ORBIT_IOS_READY \(portText)")
         // XCUITest calls must run on the main thread: the server hands requests to it.
-        var last = Date()
         while !server.done {
-            if server.drain() {
-                last = Date()
-            } else if Date().timeIntervalSince(last) > idle {
+            if !server.drain() && Date().timeIntervalSince(server.lastRequest) > idle {
                 print("ORBIT_IOS_IDLE: no request for \(Int(idle)) s, stopping")
                 break
             }
@@ -88,6 +87,19 @@ final class OrbitRunner: XCTestCase {
         }
         print("ORBIT_IOS_IDLE_WAIT_OFF: \(skipped.joined(separator: ", "))")
     }
+
+    /// Before a touch, XCTest looks for an alert of another process ("Save Password?"), closes it
+    /// by itself, and only then touches. Orbit's touch on "Not Now" then went to the page below the
+    /// alert and opened what was there. Alerts are the test's to answer, so that is switched off
+    /// here (as WebDriverAgent does). A private method: if a later Xcode renames it, nothing is
+    /// changed.
+    static func leaveAlertsAlone() {
+        let name = "doesNotHandleUIInterruptions"
+        guard let m = class_getInstanceMethod(XCUIApplication.self, NSSelectorFromString(name)) else { return }
+        let yes: @convention(block) (AnyObject) -> Bool = { _ in true }
+        method_setImplementation(m, imp_implementationWithBlock(yes))
+        print("ORBIT_IOS_ALERTS_LEFT_ALONE: \(name)")
+    }
 }
 
 final class Server {
@@ -99,6 +111,9 @@ final class Server {
     private let queue = DispatchQueue(label: "orbit-http")
     private var pending: [(String, [String: String], (Int, String) -> Void)] = []
     private let lock = NSLock()
+    /// Live pictures have a queue of their own: they neither wait for a step nor hold one up.
+    private let pictures = DispatchQueue(label: "orbit-pictures", qos: .userInitiated)
+    private var asked = Date()
     var done = false
     private var film: Film?
 
@@ -153,8 +168,29 @@ final class Server {
 
     private func enqueue(_ path: String, _ q: [String: String], _ reply: @escaping (Int, String) -> Void) {
         lock.lock()
+        asked = Date()
+        lock.unlock()
+        guard path == "/frame" else { return later(path, q, reply) }
+        pictures.async { [self] in
+            let width = Double(q["w"] ?? "") ?? 0
+            let quality = (Double(q["q"] ?? "") ?? 70) / 100
+            let jpeg = autoreleasepool { ScreenGrab.jpeg(maxWidth: width, quality: quality)?.base64EncodedString() }
+            // This Xcode or iOS does not give pictures that way: XCTest's own, on the main thread.
+            if let jpeg { reply(200, jpeg) } else { later(path, q, reply) }
+        }
+    }
+
+    private func later(_ path: String, _ q: [String: String], _ reply: @escaping (Int, String) -> Void) {
+        lock.lock()
         pending.append((path, q, reply))
         lock.unlock()
+    }
+
+    /// When the last request came in.
+    var lastRequest: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return asked
     }
 
     /// Run queued requests on the main thread. Returns whether there were any.
@@ -170,6 +206,12 @@ final class Server {
             } catch {
                 reply(500, "\(error)".replacingOccurrences(of: "\n", with: " "))
             }
+        }
+        if !work.isEmpty {
+            // A long step is not idle time.
+            lock.lock()
+            asked = Date()
+            lock.unlock()
         }
         return !work.isEmpty
     }
@@ -537,8 +579,111 @@ final class Server {
     }
 }
 
-/// A video of the screen made of screenshots: about four a second, with a short rest between
-/// them so that requests get their turn.
+/// The screen as a JPEG straight from the device's test service, as WebDriverAgent asks for it.
+/// `XCUIScreen.screenshot()` takes a lossless picture that then has to be read and packed again,
+/// and only on the main thread. Private methods: if a later Xcode or iOS renames them, this
+/// answers nil and the caller takes XCTest's own screenshot.
+enum ScreenGrab {
+    private static let lock = NSLock()
+    private static var retryAt = Date.distantPast
+    private static let send = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend")
+
+    /// The newest picture, at most `maxWidth` pixels wide (0: as the screen is).
+    static func jpeg(maxWidth: Double, quality: Double) -> Data? {
+        guard let full = full(quality: maxWidth > 0 ? 0.8 : quality) else { return nil }
+        guard maxWidth > 0 else { return full }
+        guard let source = CGImageSourceCreateWithData(full as CFData, nil),
+            let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+            let w = (p[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+            let h = (p[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue
+        else { return nil }
+        let turned = ((p[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1) >= 5
+        let (width, height) = turned ? (h, w) : (w, h)
+        // Smaller pictures are read from the JPEG at a fraction of its size, which is quick.
+        let side = max(width, height) * min(1, maxWidth / width)
+        guard let small = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(side.rounded()),
+        ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: small).jpegData(compressionQuality: quality)
+    }
+
+    static func full(quality: Double) -> Data? {
+        lock.lock()
+        let wait = Date() < retryAt
+        lock.unlock()
+        if wait { return nil }
+        if let data = request(quality) { return data }
+        // Not asked again for each picture: a service that does not answer costs a second.
+        lock.lock()
+        retryAt = Date().addingTimeInterval(30)
+        lock.unlock()
+        return nil
+    }
+
+    private static func request(_ quality: Double) -> Data? {
+        typealias Get = @convention(c) (AnyObject, Selector) -> Unmanaged<AnyObject>?
+        typealias Number = @convention(c) (AnyObject, Selector) -> Int64
+        typealias Encoding = @convention(c) (AnyObject, Selector, NSString, CGFloat) -> Unmanaged<AnyObject>?
+        typealias Request = @convention(c) (AnyObject, Selector, Int64, CGRect, AnyObject) -> Unmanaged<AnyObject>?
+        typealias Ask = @convention(c) (AnyObject, Selector, AnyObject, @escaping @convention(block) (AnyObject?, NSError?) -> Void) -> Void
+        let alloc = NSSelectorFromString("alloc")
+        let shared = NSSelectorFromString("sharedSession")
+        let daemon = NSSelectorFromString("daemonProxy")
+        let display = NSSelectorFromString("displayID")
+        let encode = NSSelectorFromString("initWithUniformTypeIdentifier:compressionQuality:")
+        let ask = NSSelectorFromString("initWithScreenID:rect:encoding:")
+        let screen = XCUIScreen.main
+        guard let send,
+            let sessions = NSClassFromString("XCTRunnerDaemonSession"), class_getClassMethod(sessions, shared) != nil,
+            class_getInstanceMethod(sessions, daemon) != nil,
+            let encodings = NSClassFromString("XCTImageEncoding"), class_getInstanceMethod(encodings, encode) != nil,
+            let requests = NSClassFromString("XCTScreenshotRequest"), class_getInstanceMethod(requests, ask) != nil,
+            screen.responds(to: display)
+        else { return nil }
+        let get = unsafeBitCast(send, to: Get.self)
+        // `init` takes over what `alloc` made, and gives back an object that is ours.
+        guard let session = get(sessions, shared)?.takeUnretainedValue(),
+            let proxy = get(session, daemon)?.takeUnretainedValue(),
+            let blankEncoding = get(encodings, alloc)?.takeUnretainedValue(),
+            let encoding = unsafeBitCast(send, to: Encoding.self)(blankEncoding, encode, "public.jpeg", quality)?.takeRetainedValue(),
+            let blankRequest = get(requests, alloc)?.takeUnretainedValue(),
+            let request = unsafeBitCast(send, to: Request.self)(
+                blankRequest, ask, unsafeBitCast(send, to: Number.self)(screen, display), .null, encoding)?.takeRetainedValue()
+        else { return nil }
+        let answer = Answer()
+        unsafeBitCast(send, to: Ask.self)(proxy, NSSelectorFromString("_XCT_requestScreenshot:withReply:"), request) { image, _ in
+            let data = NSSelectorFromString("data")
+            answer.set(image.flatMap { $0.responds(to: data) ? get($0, data)?.takeUnretainedValue() as? Data : nil })
+        }
+        return answer.wait(1)
+    }
+
+    /// A reply that may come after nobody waits for it any more.
+    private final class Answer {
+        private let lock = NSLock()
+        private let came = DispatchSemaphore(value: 0)
+        private var data: Data?
+
+        func set(_ d: Data?) {
+            lock.lock()
+            data = d
+            lock.unlock()
+            came.signal()
+        }
+
+        func wait(_ seconds: Double) -> Data? {
+            guard came.wait(timeout: .now() + seconds) == .success else { return nil }
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+    }
+}
+
+/// A video of the screen made of screenshots, with a short rest between them so that requests
+/// get their turn.
 final class Film {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("orbit-\(UUID().uuidString).mp4")
     private let writer: AVAssetWriter
@@ -577,8 +722,14 @@ final class Film {
         add(first)
         Thread.detachNewThread { [self] in
             while !flag({ stopping }) {
-                autoreleasepool { add(XCUIScreen.main.screenshot().image) }
-                Thread.sleep(forTimeInterval: 0.08)
+                let started = Date()
+                let quick = autoreleasepool {
+                    let picture = ScreenGrab.jpeg(maxWidth: 1280, quality: 0.8).flatMap { UIImage(data: $0) }
+                    add(picture ?? XCUIScreen.main.screenshot().image)
+                    return picture != nil
+                }
+                // Up to 20 a second. XCTest's own screenshots hold requests up: a full rest after each.
+                Thread.sleep(forTimeInterval: quick ? max(0.005, 0.05 + started.timeIntervalSinceNow) : 0.08)
             }
             lock.lock()
             ended = true

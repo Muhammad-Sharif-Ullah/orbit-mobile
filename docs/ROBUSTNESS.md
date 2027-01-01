@@ -21,6 +21,7 @@ an Android 17 emulator.
 | Android reads are already idle | `uiautomator dump` waits for idle itself, so one read counts as settled | `Driver::hierarchy_is_settled` |
 | Conditions (`if`, `when`) are fast | They read the screen once and do not wait; docs say to `wait` for outcomes first | docs/FLOW_FORMAT.md, examples/flows/login-data.yaml |
 | Typing is not lost after a screen change | A bare `type` waits for a focused text field (or a visible keyboard) | device: Settings search (it failed before the fix) |
+| No letter is lost after clearing a field | The text is selected and deleted like a person does, not set from outside | device: `examples/android/typing.yaml` (it failed in 4 of 6 runs before the fix, in 0 of 4 after) |
 | The keyboard does not hide targets | After typing, a tap low on the screen first hides the keyboard if it is up | `exec.rs: locate` |
 
 ## Failing well

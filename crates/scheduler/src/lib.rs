@@ -164,7 +164,7 @@ impl Shared {
     }
 
     fn compatible(&self, item: usize, device: &DeviceInfo) -> bool {
-        self.items.get(item).is_some_and(|w| w.flow.platform.is_none_or(|p| p == device.platform))
+        self.items.get(item).is_some_and(|w| fits(w, device))
     }
 
     /// Could any live device still run this task?
@@ -179,7 +179,12 @@ impl Shared {
 }
 
 fn synthetic(item: &WorkItem, device: DeviceId, status: FlowStatus, message: String, job: u64) -> FlowResult {
+    let mut secrets = orbit_core::secrets::Secrets::default();
+    for (k, v) in item.row.iter().flat_map(|r| &r.values) {
+        secrets.add(k, v);
+    }
     FlowResult {
+        secrets,
         perf: None,
         job,
         device,
@@ -206,44 +211,150 @@ pub async fn run_all(
 ) -> Summary {
     let started = Instant::now();
     let infos: Vec<DeviceInfo> = devices.iter().map(|d| d.info.clone()).collect();
+    let mut outcomes = skipped(&items, &infos);
+    let queue = tasks(&items, &infos, cfg.strategy);
+    events.send(RunEvent::RunStarted { jobs: queue.len(), devices: infos.len() });
+    let (done, _) = run_queue(devices, queue, items, flows, cfg, events.clone(), &cancel, 1).await;
+    outcomes.extend(done);
+    outcomes.sort_by(|a, b| (a.item, &a.result.device).cmp(&(b.item, &b.result.device)));
+    finished(outcomes, started.elapsed(), infos, &events)
+}
 
-    // Build tasks. Higher priority first; stable for equal priority.
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(items.get(i).map_or(0, |w| w.priority)));
+/// One run in which the devices take part one after the other, each with every item: one start,
+/// one end and one summary, whatever happens to a device.
+pub struct Turns {
+    items: Vec<WorkItem>,
+    flows: Arc<FlowSet>,
+    cfg: SchedulerConfig,
+    events: EventSink,
+    devices: Vec<DeviceInfo>,
+    outcomes: Vec<Outcome>,
+    next_job: u64,
+    /// Of the turns, without the time between them.
+    duration: Duration,
+}
+
+impl Turns {
+    /// `devices`: all that will take part, in that order, also those that are still off.
+    pub fn new(
+        devices: Vec<DeviceInfo>,
+        items: Vec<WorkItem>,
+        flows: Arc<FlowSet>,
+        cfg: SchedulerConfig,
+        events: EventSink,
+    ) -> Self {
+        let jobs = tasks(&items, &devices, Strategy::Replicate).len();
+        events.send(RunEvent::RunStarted { jobs, devices: devices.len() });
+        let outcomes = skipped(&items, &devices);
+        Self { items, flows, cfg, events, devices, outcomes, next_job: 1, duration: Duration::ZERO }
+    }
+
+    /// Run the items on the device at `place` of the list, now that it is on.
+    pub async fn run(&mut self, place: usize, slot: DeviceSlot, cancel: &CancellationToken) {
+        let started = Instant::now();
+        if let Some(d) = self.devices.get_mut(place) {
+            *d = slot.info.clone();
+        }
+        let queue = tasks(&self.items, std::slice::from_ref(&slot.info), Strategy::Replicate);
+        let (items, flows, cfg) = (self.items.clone(), Arc::clone(&self.flows), self.cfg.clone());
+        let events = self.events.clone();
+        let (done, next) = run_queue(vec![slot], queue, items, flows, cfg, events, cancel, self.next_job).await;
+        self.next_job = next;
+        self.outcomes.extend(done);
+        self.duration += started.elapsed();
+    }
+
+    /// The device at `place` does not take part: its items get this status and reason.
+    pub fn not_run(&mut self, place: usize, status: FlowStatus, why: &str) {
+        let Some(device) = self.devices.get(place) else { return };
+        for t in tasks(&self.items, std::slice::from_ref(device), Strategy::Replicate) {
+            let Some(item) = self.items.get(t.item) else { continue };
+            let result = synthetic(item, device.id.clone(), status, why.into(), 0);
+            self.outcomes.push(Outcome { item: t.item, result, attempts: Vec::new() });
+        }
+    }
+
+    /// Whether something failed and the run is to stop at the first failure.
+    pub fn is_over(&self) -> bool {
+        let failed = |o: &Outcome| matches!(o.result.status, FlowStatus::Failed | FlowStatus::Error);
+        self.cfg.fail_fast && self.outcomes.iter().any(failed)
+    }
+
+    pub fn finish(mut self) -> Summary {
+        // Stable: the devices of one item stay in the order of their turns.
+        self.outcomes.sort_by_key(|o| o.item);
+        finished(self.outcomes, self.duration, self.devices, &self.events)
+    }
+}
+
+fn fits(item: &WorkItem, device: &DeviceInfo) -> bool {
+    item.flow.platform.is_none_or(|p| p == device.platform)
+}
+
+/// What there is to run. Higher priority first; stable for equal priority.
+fn tasks(items: &[WorkItem], devices: &[DeviceInfo], strategy: Strategy) -> Vec<Task> {
+    let mut order: Vec<(usize, &WorkItem)> = items.iter().enumerate().collect();
+    order.sort_by_key(|(_, w)| std::cmp::Reverse(w.priority));
     let mut queue = Vec::new();
-    let mut done = Vec::new();
-    for &i in &order {
-        let Some(item) = items.get(i) else { continue };
-        let targets: Vec<&DeviceInfo> =
-            infos.iter().filter(|d| item.flow.platform.is_none_or(|p| p == d.platform)).collect();
-        if targets.is_empty() {
+    for (i, item) in order {
+        let mut targets = devices.iter().filter(|d| fits(item, d)).peekable();
+        let base = Task { item: i, pinned: None, excluded: HashSet::new(), attempts: Vec::new(), moves: 0 };
+        match strategy {
+            Strategy::Shard => queue.extend(targets.peek().is_some().then_some(base)),
+            Strategy::Replicate => queue.extend(targets.map(|d| Task { pinned: Some(d.id.clone()), ..base.clone() })),
+        }
+    }
+    queue
+}
+
+/// Results for the items that none of the devices can run.
+fn skipped(items: &[WorkItem], devices: &[DeviceInfo]) -> Vec<Outcome> {
+    let alone = items.iter().enumerate().filter(|(_, w)| !devices.iter().any(|d| fits(w, d)));
+    alone
+        .map(|(i, item)| {
             let platform = item.flow.platform.map_or("any", |p| match p {
                 Platform::Android => "android",
                 Platform::Ios => "ios",
             });
-            let r =
-                synthetic(item, DeviceId::new("-"), FlowStatus::Skipped, format!("no connected {platform} device"), 0);
-            done.push(Outcome { item: i, result: r.clone(), attempts: vec![] });
-            continue;
-        }
-        let base = Task { item: i, pinned: None, excluded: HashSet::new(), attempts: Vec::new(), moves: 0 };
-        match cfg.strategy {
-            Strategy::Shard => queue.push(base),
-            Strategy::Replicate => {
-                for d in targets {
-                    queue.push(Task { pinned: Some(d.id.clone()), ..base.clone() });
-                }
-            }
-        }
-    }
+            let why = format!("no connected {platform} device");
+            let result = synthetic(item, DeviceId::new("-"), FlowStatus::Skipped, why, 0);
+            Outcome { item: i, result, attempts: Vec::new() }
+        })
+        .collect()
+}
 
+fn finished(outcomes: Vec<Outcome>, duration: Duration, devices: Vec<DeviceInfo>, events: &EventSink) -> Summary {
+    let summary = Summary { outcomes, duration, devices };
+    events.send(RunEvent::RunFinished {
+        passed: summary.count(FlowStatus::Passed),
+        failed: summary.count(FlowStatus::Failed),
+        flaky: summary.count(FlowStatus::Flaky),
+        errors: summary.count(FlowStatus::Error),
+        skipped: summary.count(FlowStatus::Skipped),
+        cancelled: summary.count(FlowStatus::Cancelled),
+        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+    });
+    summary
+}
+
+/// Run the queue until it is empty or no device is left. Returns the results, unsorted, and the
+/// next free job number.
+#[allow(clippy::too_many_arguments)]
+async fn run_queue(
+    devices: Vec<DeviceSlot>,
+    queue: Vec<Task>,
+    items: Vec<WorkItem>,
+    flows: Arc<FlowSet>,
+    cfg: SchedulerConfig,
+    events: EventSink,
+    cancel: &CancellationToken,
+    next_job: u64,
+) -> (Vec<Outcome>, u64) {
+    let infos: Vec<DeviceInfo> = devices.iter().map(|d| d.info.clone()).collect();
     let parallel = cfg.parallel.unwrap_or(infos.len()).max(1);
-    events.send(RunEvent::RunStarted { jobs: queue.len(), devices: infos.len() });
-
     let shared = Arc::new(Shared {
         items,
         flows,
-        devices: infos.clone(),
         cfg,
         events,
         cancel: cancel.child_token(),
@@ -251,10 +362,11 @@ pub async fn run_all(
             queue,
             locks: HashSet::new(),
             running: 0,
-            done,
+            done: Vec::new(),
             alive: infos.iter().map(|d| d.id.clone()).collect(),
-            next_job: 1,
+            next_job,
         }),
+        devices: infos,
         changed: Notify::new(),
         slots: Semaphore::new(parallel),
     });
@@ -282,22 +394,7 @@ pub async fn run_all(
         }
         st.done.push(Outcome { item: t.item, result: r, attempts: t.attempts });
     }
-    let mut outcomes = std::mem::take(&mut st.done);
-    drop(st);
-    outcomes.sort_by(|a, b| (a.item, &a.result.device).cmp(&(b.item, &b.result.device)));
-
-    let duration = started.elapsed();
-    let count = |s: FlowStatus| outcomes.iter().filter(|o| o.result.status == s).count();
-    shared.events.send(RunEvent::RunFinished {
-        passed: count(FlowStatus::Passed),
-        failed: count(FlowStatus::Failed),
-        flaky: count(FlowStatus::Flaky),
-        errors: count(FlowStatus::Error),
-        skipped: count(FlowStatus::Skipped),
-        cancelled: count(FlowStatus::Cancelled),
-        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-    });
-    Summary { outcomes, duration, devices: infos }
+    (std::mem::take(&mut st.done), st.next_job)
 }
 
 async fn healthy(shared: &Shared, slot: &DeviceSlot) -> Result<(), String> {
@@ -333,6 +430,9 @@ fn mark_dead(shared: &Shared, id: &DeviceId, why: String) {
 
 async fn worker(shared: Arc<Shared>, slot: DeviceSlot) {
     let id = slot.info.id.clone();
+    if shared.cfg.run.record {
+        shared.events.send(RunEvent::Device { info: slot.info.clone() });
+    }
     if let Err(why) = healthy(&shared, &slot).await {
         mark_dead(&shared, &id, why);
         let _ = slot.driver.close().await;
