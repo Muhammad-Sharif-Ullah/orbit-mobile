@@ -110,10 +110,16 @@ mod tests {
 
     use super::*;
 
+    /// With `/` between folders also where the tests run on Windows.
+    fn window_args(has_hub: bool) -> Vec<String> {
+        let args = window_command(Path::new("/X.app/Contents/Developer"), "U-1", has_hub);
+        args.iter().map(|a| a.replace('\\', "/")).collect()
+    }
+
     #[test]
     fn device_hub_gets_the_address_of_the_simulator() {
         assert_eq!(
-            window_command(Path::new("/X.app/Contents/Developer"), "U-1", true),
+            window_args(true),
             ["-a", "/X.app/Contents/Applications/DeviceHub.app", "devices://device/open?id=U-1"]
         );
     }
@@ -121,7 +127,7 @@ mod tests {
     #[test]
     fn an_older_xcode_has_the_simulator_app() {
         assert_eq!(
-            window_command(Path::new("/X.app/Contents/Developer"), "U-1", false),
+            window_args(false),
             ["-a", "/X.app/Contents/Developer/Applications/Simulator.app", "--args", "-CurrentDeviceUDID", "U-1"]
         );
     }
